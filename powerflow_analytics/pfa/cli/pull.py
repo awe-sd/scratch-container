@@ -33,6 +33,7 @@ def main(argv=None) -> None:
         "outgen2": lambda: results.fetch_gen(args.study),
         "outtofindermax2": lambda: results.fetch_tofinder(args.study),
         "outconstraint2": lambda: results.fetch_constraint(args.study),
+        "outarea": lambda: results.fetch_area(args.study),
         "outgenref": lambda: gen_mapping.fetch_genref(ptoid),
         "genunit": gen_mapping.fetch_genunit,
     }

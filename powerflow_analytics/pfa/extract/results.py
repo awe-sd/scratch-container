@@ -130,3 +130,18 @@ def fetch_tofinder(study_id: int) -> pd.DataFrame:
         "OUTTOFINDERMAX2",
     )
     return df
+
+
+def fetch_area(study_id: int) -> pd.DataFrame:
+    """RUNID, ECONDISPLAMBDA per run: the area's economic-dispatch lambda, the study's system (energy) price.
+    The column is VARCHAR in OUTAREA, so it is cast; one area (ERCOT) per run."""
+    df = sf.query(
+        "AWOPF",
+        f"""
+        SELECT RUNID, NAME, TRY_TO_DOUBLE(ECONDISPLAMBDA) AS ECONDISPLAMBDA
+        FROM AWOPF.DBO.OUTAREA
+        WHERE {_runid_filter(study_id)}
+        """,
+    )
+    sf.validate_columns(df, ["RUNID", "ECONDISPLAMBDA"], "OUTAREA")
+    return df
