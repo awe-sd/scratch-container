@@ -4,7 +4,7 @@
 -- Part 1  tables:  ERCOTSEBRANCHBUSMAP, ERCOTREDACTEDLINE, ERCOTBUSINJECTION, view ERCOTBUSINJECTIONWINDOW   (AWDEV.ERCOTRT)
 -- Part 2  procs:   SP_BUILD_ERCOT_BUS_INJECTION_MAP(P_CIMFILEID)   map of every SE device end -> CIM bus, per CIM window
 --                  SP_LOAD_ERCOT_BUS_INJECTION(P_START_DATE, P_END_DATE)   hourly bus injection from SE flows
---                  SP_REFRESH_ERCOT_BUS_INJECTION(P_FIRST_DATE)   the one daily call: rebuild the windows it needs, load what is missing
+--                  SP_REFRESH_ERCOT_BUS_INJECTION()   the one daily call: rebuild the windows it needs, load what is missing
 -- Part 3  task:    TASK_REFRESH_ERCOT_BUS_INJECTION
 --
 -- Design: BUS_INJECTION_DESIGN.md. Sign: positive = flow from the bus into the branch (as ERCOTSTATIONINJECTION).
@@ -13,23 +13,29 @@
 --   Unmapped end     station-kV fallback bus (MATCHMETHOD STATIONKV / STATIONKV_AMBIGUOUS / WINDINGBUSUNKNOWN)
 -- Window: one CIM file per EFFECTIVE_FROM, the one that has line rows (then winding rows, then the highest id); view
 --   ERCOTBUSINJECTIONWINDOW, used by the map build, the loader and the refresh.
--- Known, intended differences from ERCOTSTATIONINJECTION: PAR devices and non-PAR same-kV transformers (e.g. LARDVFT_VFT_1, a
---   variable frequency transformer) are booked at both ends here; the station loader skips PARs and books one end of the others.
+-- Known, intended differences from ERCOTSTATIONINJECTION: (1) PAR devices and (2) non-PAR same-kV transformers (e.g. LARDVFT_VFT_1,
+--   a variable frequency transformer) are booked at both ends here; the station loader skips PARs and books one end of the others.
+--   (3) A transformer the winding map cannot place (its SE kV differs from its winding kV, e.g. MEXIA_AT1_H: SE 69 kV, winding AT1_H
+--   138 kV) is placed here by exact winding name (MATCHMETHOD WINDINGNAMEONLY) at both ends; the station loader drops its TO flow.
+--   A transformer TO end left empty counts as dropped flow unless STARLEG (the own winding ends on a star bus whose flow the sibling legs carry).
 -- Source files per window: line, winding and node file each fall back to the latest earlier file that has rows.
 -- A window after the last SE device end uses the devices alive at that last end.
 --
 -- Run as the role that owns AWDEV.ERCOTRT (AW_ACCESS). The procs are EXECUTE AS CALLER, so the task owner must be that
 -- role, with USAGE on the warehouse and EXECUTE TASK on the account.
--- After the first run:  GRANT SELECT ON ALL TABLES IN SCHEMA AWDEV.ERCOTRT TO ROLE AI_READ_ONLY;
+-- Grants: the schema's future grants to AI_READ_ONLY cover the new tables and view; if a select is refused, grant that object by name.
 -- First run:  CALL AWDEV.ERCOTRT.SP_BUILD_ERCOT_BUS_INJECTION_MAP();
---             CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2026-09-01', '2026-09-07');
--- Full range: CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2023-07-13', '2026-09-24');
+--             CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2026-09-01', '2026-09-07');   (check, then the history in explicit calls)
+--             CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2023-07-13', '2026-09-24');
+--             CALL AWDEV.ERCOTRT.SP_REFRESH_ERCOT_BUS_INJECTION();   (catches up to the latest SE day)
+--             ALTER TASK ... RESUME   (last line of Part 3; the task is created suspended)
 -- Daily:      CALL AWDEV.ERCOTRT.SP_REFRESH_ERCOT_BUS_INJECTION();
--- Refresh rule: load from the last day in ERCOTBUSINJECTION (that whole day again; P_FIRST_DATE if empty) to the latest day in
---   ISOERCOTSEBRANCH; nothing newer returns 'OK: nothing new' and deletes nothing. Before loading it rebuilds the map of every CIM
+-- Refresh rule: load from the last day in ERCOTBUSINJECTION (that whole day again) to the latest day in ISOERCOTSEBRANCH; an empty
+--   bus table returns 'WARN: bus table empty, run the initial load by hand' and does nothing (no P_FIRST_DATE);
+--   nothing newer returns 'OK: nothing new' and deletes nothing. Before loading it rebuilds the map of every CIM
 --   window that overlaps the load range, every window without map rows, and every window built from a fallback file whose own file
 --   has since been loaded. Days are the station loader's: a stamp belongs to the day of (stamp + 30 min).
--- Load result starts 'WARN:' when flow dropped for lack of a bus (devices with no map row, line ends with no bus) exceeds 1 MW (|MW|) in any snapshot.
+-- Load result starts 'WARN:' when flow dropped for lack of a bus (devices with no map row, line ends with no bus) exceeds 1 MW (|MW|) in any snapshot (null TO ends count for lines and for transformers that are not STARLEG).
 -- ============================================================================
 
 -- ===========================================================================
@@ -41,7 +47,7 @@ CREATE TABLE IF NOT EXISTS AWDEV.ERCOTRT.ERCOTSEBRANCHBUSMAP (
     TOBUSNUMBER NUMBER, TOBUSNAME VARCHAR(128), TOSTATION VARCHAR(128), TOKV NUMBER(6,2),
     CIMFROMBUSNUMBER NUMBER, CIMTOBUSNUMBER NUMBER,
     FROMCONNECTIVITYNODE VARCHAR(128), TOCONNECTIVITYNODE VARCHAR(128), FROMELECTRICALBUS VARCHAR(128), TOELECTRICALBUS VARCHAR(128),
-    CIMRDFID VARCHAR(64), MATCHMETHOD VARCHAR(32), ORIENTATIONMETHOD VARCHAR(32), CONVENTIONSHARE NUMBER(6,5),
+    CIMRDFID VARCHAR(64), MATCHMETHOD VARCHAR(32), ORIENTATIONMETHOD VARCHAR(32), CONVENTIONSHARE NUMBER(6,5), STARLEG BOOLEAN,
     LINEFILEID NUMBER, WINDINGFILEID NUMBER, NODEFILEID NUMBER, BUILDTIMESTAMP TIMESTAMP_NTZ
 ) CLUSTER BY (CIMFILEID);
 
@@ -84,7 +90,7 @@ BEGIN
     INSERT INTO AWDEV.ERCOTRT.ERCOTSEBRANCHBUSMAP (CIMFILEID, BRANCHDEVICEID, BRANCHDEVICENAME, BRANCHDEVICETYPE,
         FROMBUSNUMBER, FROMBUSNAME, FROMSTATION, FROMKV, TOBUSNUMBER, TOBUSNAME, TOSTATION, TOKV, CIMFROMBUSNUMBER, CIMTOBUSNUMBER,
         FROMCONNECTIVITYNODE, TOCONNECTIVITYNODE, FROMELECTRICALBUS, TOELECTRICALBUS, CIMRDFID, MATCHMETHOD, ORIENTATIONMETHOD,
-        CONVENTIONSHARE, LINEFILEID, WINDINGFILEID, NODEFILEID, BUILDTIMESTAMP)
+        CONVENTIONSHARE, STARLEG, LINEFILEID, WINDINGFILEID, NODEFILEID, BUILDTIMESTAMP)
     WITH SRC AS (
         SELECT e.EFFECTIVE_FROM, e.EFFECTIVE_TO, e.CIMFILEID,
                IFF(l.CIMFILEID IS NULL, NULL, e.CIMFILEID) AS LF, IFF(t.CIMFILEID IS NULL, NULL, e.CIMFILEID) AS WF,
@@ -179,7 +185,7 @@ BEGIN
                IFF(SWAP, TOEBNAME, FROMEBNAME) AS FEB, IFF(SWAP, FROMEBNAME, TOEBNAME) AS TEB
         FROM LORI
     ),
-    TOWN AS (
+    TOWNKV AS (
         SELECT d.CIMFILEID, d.BRANCHDEVICEID, m.STATION, m.TRANSFORMERNAME, m.WINDINGNAME, m.NOMINALKV,
                IFF(COUNT(*) OVER (PARTITION BY d.CIMFILEID, d.BRANCHDEVICEID) = 1, 'WINDINGKV', 'WINDINGNAME') AS METH
         FROM DEV d
@@ -188,6 +194,19 @@ BEGIN
         LEFT JOIN AWDEV.ERCOTRT.ERCOTSETRANSFORMERNAMECORRECTING c ON c.BRANCHDEVICEID = d.BRANCHDEVICEID
         WHERE d.BRANCHDEVICETYPE = 'Transformer'
         QUALIFY COUNT(*) OVER (PARTITION BY d.CIMFILEID, d.BRANCHDEVICEID) = 1 OR m.WINDINGNAME IN (d.TRANSFORMERENDNAME, c.TRANSFORMERENDNAME)
+    ),
+    TOWN AS (
+        SELECT CIMFILEID, BRANCHDEVICEID, STATION, TRANSFORMERNAME, WINDINGNAME, NOMINALKV, METH FROM TOWNKV
+        UNION ALL
+        SELECT d.CIMFILEID, d.BRANCHDEVICEID, t.STATION, t.TRANSFORMERNAME, t.WINDINGNAME, t.NOMINALKV, 'WINDINGNAMEONLY'
+        FROM DEV d
+        LEFT JOIN TOWNKV k ON k.CIMFILEID = d.CIMFILEID AND k.BRANCHDEVICEID = d.BRANCHDEVICEID
+        LEFT JOIN AWDEV.ERCOTRT.ERCOTSETRANSFORMERNAMECORRECTING c ON c.BRANCHDEVICEID = d.BRANCHDEVICEID
+        JOIN (SELECT DISTINCT CIMFILEID, STATION, TRANSFORMERNAME, WINDINGNAME, NOMINALKV FROM AWDEV.ERCOTRT.ERCOTTRANSFORMERWINDING
+              WHERE NOMINALKV <> 1) t
+          ON t.CIMFILEID = d.WINDINGFILEID AND t.STATION = d.FROMSTATIONNAME AND t.WINDINGNAME IN (d.TRANSFORMERENDNAME, c.TRANSFORMERENDNAME)
+        WHERE d.BRANCHDEVICETYPE = 'Transformer' AND k.BRANCHDEVICEID IS NULL
+        QUALIFY COUNT(*) OVER (PARTITION BY d.CIMFILEID, d.BRANCHDEVICEID) = 1
     ),
     TBUS AS (
         SELECT * FROM (
@@ -245,7 +264,7 @@ BEGIN
                 WHEN p.BRANCHDEVICETYPE = 'Transformer' AND p.HASOWN AND p.OWNKNOWN AND p.TOBUS IS NOT NULL
                      THEN IFF(p.TOBUS = p.FROMBUS, 'SAMEBUS', IFF(p.TMETH = 'WINDINGKV', 'KV', 'WINDINGNAME'))
                 ELSE 'NONE' END,
-           p.SHARE, p.LINEFILEID, p.WINDINGFILEID, p.NODEFILEID, CONVERT_TIMEZONE('America/Chicago', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ
+           p.SHARE, (p.BRANCHDEVICETYPE = 'Transformer' AND p.HASOWN AND p.OWNKNOWN AND p.NMIR = 0), p.LINEFILEID, p.WINDINGFILEID, p.NODEFILEID, CONVERT_TIMEZONE('America/Chicago', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ
     FROM PLACED p
     LEFT JOIN BUSDIM fb ON fb.CIMFILEID = p.CIMFILEID AND fb.BUSNUMBER = p.FROMBUS
     LEFT JOIN BUSDIM tb ON tb.CIMFILEID = p.CIMFILEID AND tb.BUSNUMBER = p.TOBUS
@@ -360,12 +379,12 @@ BEGIN
             SELECT br."TIMESTAMP" AS TS, br.BRANCHDEVICEID, IFF(m.BRANCHDEVICEID IS NULL, 'NOMAP', 'NULLEND') AS KIND,
                    IFF(m.BRANCHDEVICEID IS NULL, ABS(ZEROIFNULL(br.FROMMW)) + ABS(ZEROIFNULL(br.TOMW)),
                        IFF(m.FROMBUSNUMBER IS NULL, ABS(ZEROIFNULL(br.FROMMW)), 0)
-                       + IFF(m.TOBUSNUMBER IS NULL AND m.BRANCHDEVICETYPE = 'Line', ABS(ZEROIFNULL(br.TOMW)), 0)) AS DMW
+                       + IFF(m.TOBUSNUMBER IS NULL AND (m.BRANCHDEVICETYPE = 'Line' OR NOT COALESCE(m.STARLEG, FALSE)), ABS(ZEROIFNULL(br.TOMW)), 0)) AS DMW
             FROM TMP_FLOW br
             JOIN TMP_SNAPSHOT s ON s."TIMESTAMP" = br."TIMESTAMP"
             JOIN AWDEV.ERCOTRT.ERCOTBUSINJECTIONWINDOW w ON br."TIMESTAMP" >= w.EFFECTIVE_FROM AND br."TIMESTAMP" < w.EFFECTIVE_TO
             LEFT JOIN AWDEV.ERCOTRT.ERCOTSEBRANCHBUSMAP m ON m.CIMFILEID = w.CIMFILEID AND m.BRANCHDEVICEID = br.BRANCHDEVICEID
-            WHERE m.BRANCHDEVICEID IS NULL OR m.FROMBUSNUMBER IS NULL OR (m.TOBUSNUMBER IS NULL AND m.BRANCHDEVICETYPE = 'Line')
+            WHERE m.BRANCHDEVICEID IS NULL OR m.FROMBUSNUMBER IS NULL OR (m.TOBUSNUMBER IS NULL AND (m.BRANCHDEVICETYPE = 'Line' OR NOT COALESCE(m.STARLEG, FALSE)))
         )
     );
     COMMIT;
@@ -383,24 +402,29 @@ $$;
 -- ===========================================================================
 -- Part 2c: daily entry point (rule in the header)
 -- ===========================================================================
-CREATE OR REPLACE PROCEDURE AWDEV.ERCOTRT.SP_REFRESH_ERCOT_BUS_INJECTION(P_FIRST_DATE DATE DEFAULT '2023-07-13')
+CREATE OR REPLACE PROCEDURE AWDEV.ERCOTRT.SP_REFRESH_ERCOT_BUS_INJECTION()
 RETURNS VARCHAR LANGUAGE SQL EXECUTE AS CALLER
 AS
 $$
 DECLARE
     v_last TIMESTAMP_NTZ; v_se_max TIMESTAMP_NTZ; v_start DATE; v_end DATE; v_ids ARRAY; v_n INTEGER DEFAULT 0; v_id NUMBER;
-    v_map VARCHAR; v_load VARCHAR; v_rebuilt INTEGER DEFAULT 0;
+    v_map VARCHAR; v_load VARCHAR; v_reload VARCHAR; v_rebuilt INTEGER DEFAULT 0;
 BEGIN
     SELECT MAX("TIMESTAMP") INTO :v_last FROM AWDEV.ERCOTRT.ERCOTBUSINJECTION;
-    v_start := IFF(v_last IS NULL, P_FIRST_DATE, TO_DATE(DATEADD(MINUTE, 30, v_last)));
+    IF (v_last IS NULL) THEN RETURN 'WARN: bus table empty, run the initial load by hand'; END IF;
+    v_start := TO_DATE(DATEADD(MINUTE, 30, v_last));
     SELECT MAX("TIMESTAMP") INTO :v_se_max FROM AW.DBO.ISOERCOTSEBRANCH
     WHERE "TIMESTAMP" >= DATEADD(MINUTE, -30, :v_start::TIMESTAMP_NTZ);
-    IF (v_se_max IS NULL OR (v_last IS NOT NULL AND v_se_max <= v_last)) THEN
-        RETURN 'OK: nothing new (bus table to ' || COALESCE(TO_VARCHAR(v_last), 'empty') || ', SE feed to ' || COALESCE(TO_VARCHAR(v_se_max), 'none') || ')';
+    IF (v_se_max IS NULL OR v_se_max <= v_last) THEN
+        RETURN 'OK: nothing new (bus table to ' || TO_VARCHAR(v_last) || ', SE feed to ' || COALESCE(TO_VARCHAR(v_se_max), 'none') || ')';
     END IF;
     v_end := TO_DATE(DATEADD(MINUTE, 30, v_se_max));
 
-    SELECT COALESCE(ARRAY_AGG(e.CIMFILEID), ARRAY_CONSTRUCT()) INTO :v_ids
+    SELECT COALESCE(ARRAY_AGG(e.CIMFILEID), ARRAY_CONSTRUCT()),
+           LISTAGG(IFF(((m.L AND l.CIMFILEID IS NOT NULL) OR (m.W AND t.CIMFILEID IS NOT NULL) OR (m.N AND n.CIMFILEID IS NOT NULL))
+                       AND b.CIMFILEID IS NOT NULL,
+                       e.CIMFILEID || ' (' || TO_VARCHAR(e.EFFECTIVE_FROM) || ' to ' || TO_VARCHAR(e.EFFECTIVE_TO) || ')', NULL), '; ')
+    INTO :v_ids, :v_reload
     FROM AWDEV.ERCOTRT.ERCOTBUSINJECTIONWINDOW e
     LEFT JOIN (SELECT CIMFILEID, BOOLOR_AGG(LINEFILEID IS DISTINCT FROM CIMFILEID) AS L, BOOLOR_AGG(WINDINGFILEID IS DISTINCT FROM CIMFILEID) AS W,
                       BOOLOR_AGG(NODEFILEID IS DISTINCT FROM CIMFILEID) AS N, COUNT(*) AS ROWS_IN_MAP
@@ -408,19 +432,21 @@ BEGIN
     LEFT JOIN (SELECT DISTINCT CIMFILEID FROM AWDEV.ERCOTRT.ERCOTLINESEGMENT) l ON l.CIMFILEID = e.CIMFILEID
     LEFT JOIN (SELECT DISTINCT CIMFILEID FROM AWDEV.ERCOTRT.ERCOTTRANSFORMERWINDING) t ON t.CIMFILEID = e.CIMFILEID
     LEFT JOIN (SELECT DISTINCT CIMFILEID FROM AW.DBO.CIMCONNODE) n ON n.CIMFILEID = e.CIMFILEID
+    LEFT JOIN (SELECT DISTINCT CIMFILEID FROM AWDEV.ERCOTRT.ERCOTBUSINJECTION) b ON b.CIMFILEID = e.CIMFILEID
     WHERE e.EFFECTIVE_TO > (SELECT MIN(e2.EFFECTIVE_FROM) FROM AWDEV.ERCOTRT.ERCOTBUSINJECTIONWINDOW e2
                             JOIN (SELECT DISTINCT CIMFILEID FROM AWDEV.ERCOTRT.ERCOTLINESEGMENT) l2 ON l2.CIMFILEID = e2.CIMFILEID)
       AND (m.ROWS_IN_MAP IS NULL
            OR (e.EFFECTIVE_FROM < DATEADD(MINUTE, -30, DATEADD(DAY, 1, :v_end::TIMESTAMP_NTZ)) AND e.EFFECTIVE_TO > DATEADD(MINUTE, -30, :v_start::TIMESTAMP_NTZ))
            OR (m.L AND l.CIMFILEID IS NOT NULL) OR (m.W AND t.CIMFILEID IS NOT NULL) OR (m.N AND n.CIMFILEID IS NOT NULL));
-    SELECT ARRAY_SIZE(:v_ids) INTO :v_n;
+    v_n := ARRAY_SIZE(v_ids);
     FOR i IN 1 TO v_n DO
-        SELECT GET(:v_ids, :i - 1)::NUMBER INTO :v_id;
+        v_id := GET(v_ids, i - 1)::NUMBER;
         CALL AWDEV.ERCOTRT.SP_BUILD_ERCOT_BUS_INJECTION_MAP(:v_id) INTO :v_map;
         v_rebuilt := v_rebuilt + 1;
     END FOR;
     CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION(:v_start, :v_end) INTO :v_load;
-    RETURN 'map windows rebuilt: ' || v_rebuilt || '; load: ' || v_load;
+    RETURN 'map windows rebuilt: ' || v_rebuilt || '; load: ' || v_load
+        || IFF(v_reload IS NULL, '', '; RELOAD NEEDED, loaded windows whose map source changed: ' || v_reload);
 END;
 $$;
 
@@ -433,7 +459,8 @@ CREATE OR REPLACE TASK AWDEV.ERCOTRT.TASK_REFRESH_ERCOT_BUS_INJECTION
     SCHEDULE = 'USING CRON 0 6 * * * America/Chicago'
 AS
     CALL AWDEV.ERCOTRT.SP_REFRESH_ERCOT_BUS_INJECTION();
-ALTER TASK AWDEV.ERCOTRT.TASK_REFRESH_ERCOT_BUS_INJECTION RESUME;
+-- RUN LAST, only after the full history load and one manual refresh CALL (the task is created suspended):
+-- ALTER TASK AWDEV.ERCOTRT.TASK_REFRESH_ERCOT_BUS_INJECTION RESUME;
 
 -- Task history:
 -- SELECT NAME, STATE, SCHEDULED_TIME, COMPLETED_TIME, ERROR_MESSAGE, RETURN_VALUE

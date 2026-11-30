@@ -20,7 +20,7 @@ def test_map_select_is_the_proc_insert_select_with_bound_file():
 def test_map_columns_match_select_width():
     cols = v.map_columns()
     assert cols[0] == "CIMFILEID" and "ORIENTATIONMETHOD" in cols and cols[-1] == "BUILDTIMESTAMP"
-    assert len(cols) == len(set(cols)) == 26
+    assert len(cols) == len(set(cols)) == 27
 
 
 def test_leg_query_splices_flow_map_and_loader_ctes_once():
@@ -88,6 +88,8 @@ def test_classification_and_station_cause():
     dev = pd.DataFrame({"BRANCHDEVICEID": [10, 11], "BRANCHDEVICETYPE": ["Transformer", "Transformer"], "ISPAR": [True, False]})
     gone = v.classify_not_in_v2(legs, dev)
     assert gone.set_index("STATION").REASON.to_dict() == {"P": "PAR", "L": "TRANSFORMER_NOT_PAR"}
+    legs2 = legs.assign(MATCHMETHOD=["WINDINGKV", "WINDINGNAMEONLY"])
+    assert v.classify_not_in_v2(legs2, dev).set_index("STATION").REASON["L"] == "WINDINGNAMEONLY_NOT_IN_V2"
     cmp_df = pd.DataFrame({"STATION": ["L", "Z"], "BUS_MW": [0.0, 9.0], "OLD_MW": [-25.0, 0.0], "DIFF_MW": [25.0, 9.0],
                            "WITHIN_TOL": [False, False], "STATUS": ["BOTH", "BOTH"]})
     out = v.explain_station(cmp_df, gone).set_index("STATION")
@@ -107,7 +109,20 @@ def test_single_window_definition_used_everywhere():
 def test_refresh_has_no_cursor_call_into_loop_variable_pattern():
     body = v.proc_dollar_body(v.BUS_SQL.read_text(), "SP_REFRESH_ERCOT_BUS_INJECTION")
     assert ":r." not in body and "CURSOR" not in body.upper()
-    assert "P_FIRST_DATE" in body and "nothing new" in body
+    assert "P_FIRST_DATE" not in body and "nothing new" in body and "bus table empty" in body
+    assert "v_n := ARRAY_SIZE(v_ids)" in body and "v_id := GET(v_ids, i - 1)::NUMBER" in body
+
+
+def test_task_created_suspended_and_resume_is_commented():
+    text = v.BUS_SQL.read_text()
+    lines = [ln for ln in text.splitlines() if "RESUME" in ln]
+    assert lines and all(ln.lstrip().startswith("--") for ln in lines)
+    assert "GRANT SELECT ON ALL TABLES" not in text
+
+
+def test_transformer_to_end_null_counts_as_dropped_unless_starleg():
+    sub = v.dropped_subquery()
+    assert "COALESCE(m.STARLEG, FALSE)" in sub and "'Line' OR NOT" in sub
 
 
 def test_dropped_subquery_extracts_balanced_select():
@@ -151,7 +166,7 @@ def test_orientation_check_prefers_built_over_swapped():
     pure = v.pure_switching(g, set(), set())
     same = {f"S{i}" for i in range(n)}
     res = v.orientation_check(legs, same, pure)
-    assert res["n"] == n and res["pass"] and res["built_p90"] < res["swapped_p90"]
+    assert res["n"] == n and res["pass"] and res["built_p90"] <= 0.2 * res["swapped_p90"]
     bad = legs.copy()
     sw = bad.BRANCHDEVICEID.isin(same)
     bad.loc[sw, "BUSNUMBER"] = bad[sw].BUSNUMBER.map(lambda b: b + 1 if b % 10 == 2 else b - 1)
@@ -166,20 +181,32 @@ def test_kcl_groups_only_pure_and_reports_percentiles():
     dim = pd.DataFrame({"BUSSTATION": [f"S{i}" for i in idx], "BUSKV": [138.0] * n}, index=idx)
     g = pd.DataFrame({"NET": [0.1] * n, "NLINE": [2.0] * n, "NXF": [0.0] * n, "CIMDEG": [2.0] * n}, index=idx)
     res, _ = v.kcl_check(dim, g, set(), set(), set())
-    assert res["groups"] == n and res["pass"] and res["p99"] == pytest.approx(0.1)
+    assert res["groups"] == n and res["pass"] and res["p99"] == pytest.approx(0.1) and res["share_lt1"] == 1.0
+    g2 = g.copy()
+    g2.loc[1:10, "NET"] = 50.0
+    assert not v.kcl_check(dim, g2, set(), set(), set())[0]["pass"]
     res2, _ = v.kcl_check(dim, g, {1, 2}, set(), {"S3"})
     assert res2["groups"] == n - 3
 
 
-def test_generator_sign_check_independent_of_end_naming():
-    dev = pd.DataFrame({"BRANCHDEVICEID": list(range(20)), "BRANCHDEVICETYPE": "Line", "FROMSTATIONNAME": "S", "TOSTATIONNAME": "S"})
+def test_generator_sign_check_independent_of_end_naming_and_skips_non_generator_leads():
+    dev = pd.DataFrame({"BRANCHDEVICEID": list(range(25)), "BRANCHDEVICETYPE": "Line", "FROMSTATIONNAME": "S", "TOSTATIONNAME": "S"})
     rows = []
-    for i in range(20):  # gen bus 100+i is the TO end for even devices, the FROM end for odd ones; it always pushes out
-        gen_side, other = ("TO", "FROM") if i % 2 == 0 else ("FROM", "TO")
-        rows += [(i, gen_side, 100 + i, 30.0), (i, other, 500 + i, -30.0)]
+    for i in range(20):  # unit bus 100+i is the TO end for even devices, the FROM end for odd ones; it always pushes out
+        unit_side, other = ("TO", "FROM") if i % 2 == 0 else ("FROM", "TO")
+        rows += [(i, unit_side, 100 + i, 30.0), (i, other, 500 + i, -30.0)]
+    for i in range(20, 25):  # unit bus with a negative flow but no resource-node partner: not a generator lead, not sampled
+        rows += [(i, "FROM", 100 + i, -80.0), (i, "TO", 600 + i, 80.0)]
     legs = pd.DataFrame(rows, columns=["BRANCHDEVICEID", "SIDE", "BUSNUMBER", "MW"])
-    res, bad = v.generator_sign_check(legs, dev, set(range(100, 120)))
+    units, rn = set(range(100, 125)), set(range(500, 520))
+    res, bad = v.generator_sign_check(legs, dev, units, rn)
     assert res["n"] == 20 and res["share"] == 1.0 and res["pass"] and bad.empty
-    legs.loc[legs.BUSNUMBER < 200, "MW"] *= -1
-    legs.loc[legs.BUSNUMBER >= 200, "MW"] *= -1
-    assert not v.generator_sign_check(legs, dev, set(range(100, 120)))[0]["pass"]
+    flipped = legs.assign(MW=-legs.MW)
+    assert not v.generator_sign_check(flipped, dev, units, rn)[0]["pass"]
+
+
+def test_generator_sign_check_not_evaluated_with_few_leads():
+    dev = pd.DataFrame({"BRANCHDEVICEID": [1], "BRANCHDEVICETYPE": "Line", "FROMSTATIONNAME": "S", "TOSTATIONNAME": "S"})
+    legs = pd.DataFrame({"BRANCHDEVICEID": [1, 1], "SIDE": ["FROM", "TO"], "BUSNUMBER": [100, 500], "MW": [30.0, -30.0]})
+    res, _ = v.generator_sign_check(legs, dev, {100}, {500})
+    assert res["n"] == 1 and res["pass"] is None

@@ -228,3 +228,9 @@ a later step over this table, not part of this build.
 - Placement checks that can fail (verify script): same-station line orientation (as built vs ends swapped at pure switching buses), the group KCL above, and the generator-terminal sign (MW at the winding-bus end of same-station leads, gate 0.75 at one snapshot because storage charging and auxiliary load are negative).
 - Window: one CIM file per EFFECTIVE_FROM, the one with line rows, then winding rows, then the highest id (view ERCOTBUSINJECTIONWINDOW). `MIN(CIMFILEID)` was wrong for 2025Dec.L1 (141 has no rows, 145 does), 2023Sep.L4 (15 has rows, 18 none) and 2026Oct.L3 (399 has rows, 407 none); it cost THW_XT61/XT62 their other-winding leg (THW -14.225 MW against the station table at 2025-12-04 12:57).
 - Daily load is "from the last loaded day to the latest SE day", not a lookback; SE data arrives with about a 60-day lag.
+
+## 2026-11-30 state, round 3
+
+- Third intended difference from the station table: a transformer whose SE kV differs from its winding kV and so has no winding-map row (MEXIA_AT1_H, device 16817: SE 69 kV, winding AT1_H 138 kV) is placed by exact winding name (MATCHMETHOD WINDINGNAMEONLY) at both ends; the station loader books only its FROM end. Station difference at MEXIA 2026-09-05 12:57: +7.392 MW.
+- Placement checks (ii) and (iii) need resource-node rows in the window's node file; files such as 8, 15, 66 and 116 have none, so those checks are not evaluated there (round 2 numbers for those snapshots were computed without resource-node information and are withdrawn).
+- Unplaced transformers remain (exact name only): GARZA_1_69_1_H, GARZA_1_138_1_H (windings 138_69A1_H/L), SEMINOLE_SEM1 and TGF_XT1 (no winding rows in file 66), W_LD_138_LDXF, HEN_T1, SASASW_AT_M_H; their TO flow now counts as dropped.

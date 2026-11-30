@@ -255,6 +255,8 @@ def classify_not_in_v2(legs, devinfo):
     gone = legs[~legs.INV2].merge(devinfo[keep], on="BRANCHDEVICEID", how="left")
     gone["REASON"] = "OTHER"
     gone.loc[gone.BRANCHDEVICETYPE == "Transformer", "REASON"] = "TRANSFORMER_NOT_PAR"
+    if "MATCHMETHOD" in gone:
+        gone.loc[(gone.BRANCHDEVICETYPE == "Transformer") & (gone.MATCHMETHOD == "WINDINGNAMEONLY"), "REASON"] = "WINDINGNAMEONLY_NOT_IN_V2"
     gone.loc[gone.ISPAR.fillna(False).astype(bool), "REASON"] = "PAR"
     return gone
 
@@ -317,7 +319,7 @@ def swapped_same_station_net(legs, same_station_ids):
 def orientation_check(legs, same_station_ids, pure):
     """Net at pure switching buses touched by same-station lines: as built versus those lines' ends swapped.
 
-    Pass: as-built p90 below the swapped p90 and as-built p50 not above the swapped p50 (n >= 20).
+    Pass: as-built p90 at most 0.2 x the swapped p90 and as-built p50 not above the swapped p50 (n >= 20).
     """
     touched = set(legs[legs.BRANCHDEVICEID.isin(same_station_ids)].BUSNUMBER)
     pt = pure[pure.index.isin(touched)]
@@ -325,8 +327,11 @@ def orientation_check(legs, same_station_ids, pure):
     built = pt.NET.abs()
     res = {"n": len(pt), "built_p50": built.quantile(.5) if len(pt) else float("nan"), "built_p90": built.quantile(.9) if len(pt) else float("nan"),
            "swapped_p50": sw.quantile(.5) if len(pt) else float("nan"), "swapped_p90": sw.quantile(.9) if len(pt) else float("nan")}
-    res["pass"] = bool(len(pt) >= 20 and res["built_p90"] < res["swapped_p90"] and res["built_p50"] <= res["swapped_p50"])
+    res["pass"] = bool(len(pt) >= 20 and res["built_p90"] <= 0.2 * res["swapped_p90"] and res["built_p50"] <= res["swapped_p50"])
     return res
+
+
+KCL_MIN_SHARE = 0.70
 
 
 def kcl_check(dim, g, rn_buses, wind_buses, loadgen_stations, limit_mw=1.0):
@@ -334,8 +339,8 @@ def kcl_check(dim, g, rn_buses, wind_buses, loadgen_stations, limit_mw=1.0):
 
     A group qualifies when none of its buses has a resource node, winding or transformer leg, every CIM line end on it is carried
     by an SE device, and its station has no load or generator definition (loads are not in the CIM node table).
-    Pass: median |group net| below 1 MW with at least 20 groups. p90 / p99 / max are reported, not gated: loads missing from the
-    definitions leave a tail (large industrial taps), which is why the gate is the median.
+    Pass: share of qualifying groups with |net| < 1 MW is at least KCL_MIN_SHARE (0.70; the eight snapshots give 0.76 to 0.79) with at least 20 groups. Median, p90, p99 and max
+    are reported: loads missing from the definitions leave a tail (large industrial taps), so the tail is not gated.
     """
     d = dim.copy()
     d["KVR"] = d.BUSKV.round(1)
@@ -347,28 +352,31 @@ def kcl_check(dim, g, rn_buses, wind_buses, loadgen_stations, limit_mw=1.0):
     a = ok.NET.abs()
     res = {"groups": len(ok), "multi_bus_groups": int((ok.NBUS > 1).sum()), "p50": a.quantile(.5) if len(ok) else float("nan"),
            "p90": a.quantile(.9) if len(ok) else float("nan"), "p99": a.quantile(.99) if len(ok) else float("nan"),
-           "max": a.max() if len(ok) else float("nan")}
-    res["pass"] = bool(len(ok) >= 20 and res["p50"] < limit_mw)
+           "max": a.max() if len(ok) else float("nan"), "share_lt1": float((a < limit_mw).mean()) if len(ok) else float("nan")}
+    res["pass"] = bool(len(ok) >= 20 and res["share_lt1"] >= KCL_MIN_SHARE)
     return res, ok.assign(A=a).sort_values("A", ascending=False).head(5)
 
 
-def generator_sign_check(legs, dev, gen_buses, min_mw=20.0, min_share=0.75):
-    """Same-station lines with a generator-terminal bus at exactly one end: MW at that end (flow from the bus into the lead).
+def generator_sign_check(legs, dev, unit_buses, rn_buses, min_mw=20.0, min_share=0.9):
+    """Generator leads: same-station lines with a unit bus at exactly one end and a resource-node bus at the other.
 
-    gen_buses: buses with a transformer winding and no two-station line. Independent of which end the feed calls FROM.
-    Leads with |MW| >= min_mw. Storage charging and auxiliary load put some below zero, so one snapshot is gated at 0.75, not 0.9
-    (a lead with its ends swapped would give a share near 0.2). At least 10 leads.
+    unit_buses: buses with a transformer winding and no two-station line (the generator terminal side). The check reads MW at the
+    unit end (flow from the bus into the lead), independent of which end the feed calls FROM. Leads with |MW| >= min_mw, at least 10.
+    Pass: share positive >= min_share. Same-station lines that are not generator leads (collector ties, station service) are not sampled.
     """
     ss = set(dev[(dev.BRANCHDEVICETYPE == "Line") & (dev.FROMSTATIONNAME == dev.TOSTATIONNAME)].BRANCHDEVICEID)
     x = legs[legs.BRANCHDEVICEID.isin(ss)].copy()
-    x["GEN"] = x.BUSNUMBER.isin(gen_buses)
-    cnt = x.groupby("BRANCHDEVICEID").GEN.agg(["sum", "size"])
-    one = cnt[(cnt["sum"] == 1) & (cnt["size"] == 2)].index
-    f = x[x.BRANCHDEVICEID.isin(one) & x.GEN]
+    x["UNIT"] = x.BUSNUMBER.isin(unit_buses)
+    x["RN"] = x.BUSNUMBER.isin(rn_buses)
+    ok_ids = []
+    for did, grp in x.groupby("BRANCHDEVICEID"):
+        if len(grp) == 2 and grp.UNIT.sum() == 1 and grp[~grp.UNIT].RN.iloc[0]:
+            ok_ids.append(did)
+    f = x[x.BRANCHDEVICEID.isin(ok_ids) & x.UNIT]
     f = f[f.MW.abs() >= min_mw]
     pos = int((f.MW > 0).sum())
     res = {"n": len(f), "positive": pos, "share": pos / len(f) if len(f) else float("nan")}
-    res["pass"] = bool(len(f) >= 10 and res["share"] >= min_share)
+    res["pass"] = (res["share"] >= min_share) if len(f) >= 10 else None  # None: too few generator leads to judge
     return res, f[f.MW <= 0]
 
 
@@ -506,30 +514,34 @@ def run(ts, source, out_dir, check_loader_select=False):
     g = bus_degree_table(legs, seg)
     results = {}
     if rn is None:
-        print("  placement checks (i) (ii): NOT EVALUATED, no node file (no resource-node information) for this window")
+        print("  placement checks (i) (ii) (iii): NOT EVALUATED, no node file for this window")
     else:
         pure = pure_switching(g, rn, wind_buses)
         dsame = dev[(dev.BRANCHDEVICETYPE == "Line") & (dev.FROMSTATIONNAME == dev.TOSTATIONNAME)].BRANCHDEVICEID
         o = orientation_check(legs, set(dsame), pure)
         results["orientation"] = o
         print(f"  check (i) same-station orientation, pure switching buses touched by same-station lines n={o['n']}: |net| as built p50 {o['built_p50']:.2f} "
-              f"p90 {o['built_p90']:.2f}; ends swapped p50 {o['swapped_p50']:.2f} p90 {o['swapped_p90']:.2f} -> {'PASS' if o['pass'] else 'FAIL'}")
+              f"p90 {o['built_p90']:.2f}; ends swapped p50 {o['swapped_p50']:.2f} p90 {o['swapped_p90']:.2f} (pass: as-built p90 <= 0.2 x swapped) -> {'PASS' if o['pass'] else 'FAIL'}")
         lg = set(q("SELECT DISTINCT s.STATIONNAME FROM AWDEV.ERCOTRT.ERCOTRTPSSELDDEF l JOIN AWDEV.ERCOTRT.ERCOTRTPSSESTATION s ON s.ERCOTRTPSSESTATIONID = l.STATIONID "
                    "UNION SELECT DISTINCT s.STATIONNAME FROM AWDEV.ERCOTRT.ERCOTRTPSSEGNDEF g JOIN AWDEV.ERCOTRT.ERCOTRTPSSESTATION s ON s.ERCOTRTPSSESTATIONID = g.STATIONID").STATIONNAME)
-        k, worst = kcl_check(dim, g, rn, wind_buses, lg)
-        results["kcl"] = k
-        print(f"  check (ii) KCL per station-kV group of pure switching buses: groups {k['groups']} (multi-bus {k['multi_bus_groups']}), |net| p50 {k['p50']:.2f} "
-              f"p90 {k['p90']:.2f} p99 {k['p99']:.2f} max {k['max']:.2f} (pass median < 1 MW; tail = loads not in the definitions) -> {'PASS' if k['pass'] else 'FAIL'}")
-        if not k["pass"]:
-            print(worst.to_string())
-    two = seg[seg.FS != seg.TS]
-    gen_buses = wind_buses - (set(two.F.dropna()) | set(two.T.dropna()))
-    gs, gbad = generator_sign_check(legs, dev, gen_buses)
-    results["generator_sign"] = gs
-    print(f"  check (iii) generator-terminal sign: same-station leads with a winding bus (no two-station line) at one end, |MW| >= 20: n={gs['n']}, "
-          f"MW at that end > 0 share {gs['share']:.3f} (pass >= 0.75) -> {'PASS' if gs['pass'] else 'FAIL'}")
-    if len(gbad):
-        print("    negative: " + ", ".join(f"{r.BRANCHDEVICENAME} {r.MW:.0f}" for r in gbad.head(8).itertuples()))
+        if not rn:
+            print("  check (ii) KCL: NOT EVALUATED, the node file has no resource-node rows (generator buses cannot be told from switching buses)")
+        else:
+            k, worst = kcl_check(dim, g, rn, wind_buses, lg)
+            results["kcl"] = k
+            print(f"  check (ii) KCL per station-kV group of pure switching buses: groups {k['groups']} (multi-bus {k['multi_bus_groups']}), |net| share < 1 MW {k['share_lt1']:.3f} "
+                  f"(pass >= {KCL_MIN_SHARE}), p50 {k['p50']:.2f} p90 {k['p90']:.2f} p99 {k['p99']:.2f} max {k['max']:.2f} (tail = loads not in the definitions) -> {'PASS' if k['pass'] else 'FAIL'}")
+            if not k["pass"]:
+                print(worst.to_string())
+        two = seg[seg.FS != seg.TS]
+        gen_buses = wind_buses - (set(two.F.dropna()) | set(two.T.dropna()))
+        gs, gbad = generator_sign_check(legs, dev, gen_buses, rn)
+        results["generator_sign"] = gs
+        verdict = "NOT EVALUATED (fewer than 10 generator leads)" if gs["pass"] is None else ("PASS" if gs["pass"] else "FAIL")
+        print(f"  check (iii) generator-lead sign: same-station leads from a unit bus (winding, no two-station line) to a resource-node bus, |MW| >= 20: n={gs['n']}, "
+              f"MW at the unit end > 0 share {gs['share']:.3f} (pass >= 0.9, n >= 10) -> {verdict}")
+        if len(gbad):
+            print("    negative: " + ", ".join(f"{r.BRANCHDEVICENAME} {r.MW:.0f}" for r in gbad.head(8).itertuples()))
     summary.to_csv(out_dir / f"summary_{tag}.csv", index=False)
     return summary, results, dsum
 
