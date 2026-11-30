@@ -110,7 +110,7 @@ def test_refresh_has_no_cursor_call_into_loop_variable_pattern():
     body = v.proc_dollar_body(v.BUS_SQL.read_text(), "SP_REFRESH_ERCOT_BUS_INJECTION")
     assert "(:r." not in body
     assert "P_FIRST_DATE" not in body and "nothing new" in body and "bus table empty" in body
-    assert "RESULTSET" in body and "FOR r IN rs DO" in body and "LET v_id NUMBER := r.CIMFILEID;" in body
+    assert "RESULTSET" in body and "LET c1 CURSOR FOR rs;" in body and "FOR r IN c1 DO" in body and "LET v_id NUMBER := r.CIMFILEID;" in body
     assert "ARRAY" not in body.upper().replace("BOOLOR_AGG", "") and "ARRAY_CONTAINS" not in body
 
 
