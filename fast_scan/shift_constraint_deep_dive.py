@@ -12,7 +12,7 @@ from pfa.sf import query
 
 from compare_validation_shifts import get_date_range, pull_joined_raw, check_duplicates
 from mismatch_analysis import resolve_signs_and_offset
-from shift_common import REFERENCE_CPNODEID, cache_dir as study_cache_dir, dart_chain_sql, output_dir, window_label
+from shift_common import DART_SHIFT_TABLE, REFERENCE_CPNODEID, cache_dir as study_cache_dir, dart_chain_sql, output_dir, window_label
 
 HUBZONE_PREFIXES = ("LZ_", "HB_")
 
@@ -80,7 +80,7 @@ def identify_id(check_id: int, study_id: int, branch_label: str, ctg_label: str)
     df = query("AW", f"SELECT * FROM AW.DBO.congDefConstraint WHERE congConstraintID={check_id}")
     if not df.empty:
         result["matches"].append("congConstraintID")
-    df = query("AW", f"SELECT COUNT(*) n FROM AW.DBO.PSENSHIFT WHERE psenshiftid={check_id}")
+    df = query("AW", f"SELECT COUNT(*) n FROM {DART_SHIFT_TABLE} WHERE psenshiftid={check_id}")
     n = int(df.iloc[0, 0]) if not df.empty else 0
     if n > 0:
         result["matches"].append(f"PSENSHIFTID ({n} PSENSHIFT rows)")

@@ -1,6 +1,6 @@
 import re
 
-from shift_common import dart_chain_sql, window_label
+from shift_common import DART_SHIFT_TABLE, dart_chain_sql, window_label
 
 
 def norm(s):
@@ -12,7 +12,7 @@ def test_chain_minimal_variant():
     assert sql.startswith("SELECT DISTINCT cd.congConstraintID FROM AW.dbo.psenShiftDef psd INNER JOIN AW.DBO.congDefConstraint cd")
     for t in ("congDefMonitor cdm", "congDefContingency cdc", "branchMonitored bm", "AW.DBO.branch b"):
         assert t in sql
-    assert "PSENSHIFT ps" not in sql and "CPNODE" not in sql and "QUALIFY" not in sql
+    assert "PSENSHIFTVIEW ps" not in sql and "CPNODE" not in sql and "QUALIFY" not in sql
     assert "psd.isoMarketID = 6 AND psd.psenShiftTypeId = 14" in sql
     assert "psd.extractionEnd >= '2026-06-01' AND psd.extractionEnd <= '2026-06-30'" in sql
     assert "b.branchName = 'BR' AND cdc.congContName = 'CT'" in sql
@@ -21,11 +21,13 @@ def test_chain_minimal_variant():
 def test_chain_full_variant_join_order_and_dedupe():
     sql = norm(dart_chain_sql("x", "a", "b", "BR", "CT", psenshift=True, cpnode=True, dedupe=True,
                               extra_where="AND (cp.name LIKE 'LZ$_%')"))
-    order = ["psenShiftDef psd", "PSENSHIFT ps ON ps.psenshiftid = psd.psenshiftid", "congDefConstraint cd",
+    order = ["psenShiftDef psd", "AW.DBO.PSENSHIFTVIEW ps ON ps.psenshiftid = psd.psenshiftid", "congDefConstraint cd",
              "congDefMonitor cdm", "congDefContingency cdc", "branchMonitored bm", "AW.DBO.branch b",
              "CPNODE cp ON cp.cpnodeid = ps.cpnodeid"]
     pos = [sql.index(t) for t in order]
     assert pos == sorted(pos)
+    assert DART_SHIFT_TABLE == "AW.DBO.PSENSHIFTVIEW"
+    assert "AW.DBO.PSENSHIFT ps" not in sql
     assert "AND (cp.name LIKE 'LZ$_%')" in sql
     assert sql.endswith("QUALIFY ROW_NUMBER() OVER (PARTITION BY psd.psenshiftid, ps.cpnodeid ORDER BY psd.psenshiftid) = 1")
 

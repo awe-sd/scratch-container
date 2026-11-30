@@ -5,6 +5,7 @@ from pathlib import Path
 import pandas as pd
 from pfa.sf import query, quote
 
+DART_SHIFT_TABLE = "AW.DBO.PSENSHIFTVIEW"
 REFERENCE_CPNODEID = 12791
 OUTPUT_ROOT = Path(__file__).resolve().parent / "output" / "validation_shift_compare"
 
@@ -51,7 +52,7 @@ def dart_chain_sql(select: str, start: str, end: str, branch_label: str, ctg_lab
     -> congDefMonitor -> congDefContingency -> branchMonitored -> branch -> [CPNODE]."""
     joins = ["AW.dbo.psenShiftDef psd"]
     if psenshift:
-        joins.append("INNER JOIN AW.DBO.PSENSHIFT ps ON ps.psenshiftid = psd.psenshiftid")
+        joins.append(f"INNER JOIN {DART_SHIFT_TABLE} ps ON ps.psenshiftid = psd.psenshiftid")
     joins += [
         "INNER JOIN AW.DBO.congDefConstraint cd ON cd.congConstraintID = psd.congConstraintID",
         "INNER JOIN AW.DBO.congDefMonitor cdm ON cdm.congMontID = cd.congMontID",
