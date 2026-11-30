@@ -128,7 +128,7 @@ Rules: copy TMP_FLOW and TMP_SNAPSHOT from V2 verbatim (same padding, same half-
 
 Expected: between 8,000 and 10,500 bus rows; no flow timestamp in the week joins two CIMFILEIDs (`SELECT "TIMESTAMP", COUNT(DISTINCT CIMFILEID) ... HAVING > 1` returns nothing); SUM by station equals `ERCOTSTATIONINJECTION` summed over KVLEVEL at the same timestamp within 1 MW for every station except those holding a device listed in `AW.DBO.PARERCOTSTATION` (print those with the difference; expect each under 15 MW in magnitude, the PAR loss); BRAUNIG rows at 5475, 5474 and 170135 present.
 
-- [ ] **Step 2: Write `stationinjection/sp_load_ercot_bus_injection.sql`**: header in V2 style, CREATE TABLE IF NOT EXISTS, the proc, Usage lines `CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2023-07-13', '2023-07-31');` and the full range `('2023-07-13', '2026-09-24')`, and a Verification section containing the Step 1 station roll-up query against the real table, the Braunig 2026-06-23 13:57 query, and `SELECT COUNT(*), COUNT(DISTINCT "TIMESTAMP") FROM AWDEV.ERCOTRT.ERCOTBUSINJECTION WHERE "TIMESTAMP" >= '2026-09-01' AND "TIMESTAMP" < '2026-09-08'`.
+- [ ] **Step 2: Write `stationinjection/sp_load_ercot_bus_injection.sql`**: header in V2 style, CREATE TABLE IF NOT EXISTS, the proc, Usage lines `CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2023-07-13', '2023-07-31');` and the full range `('2023-07-13', <latest SE day>)`, and a Verification section containing the Step 1 station roll-up query against the real table, the Braunig 2026-06-23 13:57 query, and `SELECT COUNT(*), COUNT(DISTINCT "TIMESTAMP") FROM AWDEV.ERCOTRT.ERCOTBUSINJECTION WHERE "TIMESTAMP" >= '2026-09-01' AND "TIMESTAMP" < '2026-09-08'`.
 
 - [ ] **Step 3: Hand to sdalvi**: run the file, then `CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2026-09-01', '2026-09-07');` first (one week spanning the 2026-09-01 23:00 switch into file 387). Stop until it ran.
 
@@ -162,7 +162,7 @@ Queries (spec Verification section), each with its pass line:
 6. Row counts per month and distinct timestamps per month vs `ERCOTSTATIONINJECTION`. Pass: identical timestamp counts.
 
 - [ ] **Step 1: Write both files; run the .py against the one loaded week from Task 3 (queries 2, 4, 5 adapted to that week)**. Expected: query 2 under 2 MW, query 5 matches.
-- [ ] **Step 2: Hand to sdalvi**: `CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2023-07-13', '2026-09-24');` (expect hours; V2 ran the same range). Stop until it ran.
+- [ ] **Step 2: Hand to sdalvi**: `CALL AWDEV.ERCOTRT.SP_LOAD_ERCOT_BUS_INJECTION('2023-07-13', <latest SE day>);` where the latest SE day is `SELECT TO_DATE(DATEADD(MINUTE, 30, MAX("TIMESTAMP"))) FROM AW.DBO.ISOERCOTSEBRANCH WHERE "TIMESTAMP" >= '2026-09-01'` (2026-10-01 today)`;` (expect hours; V2 ran the same range). Stop until it ran.
 - [ ] **Step 3: Run `verify_ercot_bus_injection.py`, save the output file.** Expected: the pass lines above; anything failing goes back to the owning task.
 - [ ] **Step 4: Opus grading gate**: dispatch an Opus reviewer with the spec, the two .sql files and the verification script, the verification output, and the questions: does the station roll-up prove conservation; would a file in the old convention be visible in query 4 before it corrupted a generator lead; is the redacted-line list credible against `/tmp/probes/absent_from_se_387.csv`. Fix and re-run until it passes.
 - [ ] **Step 5: Commit**
