@@ -84,3 +84,6 @@ archive/load-forecast/output*
 /precog
 /upload.txt
 /upload_run.txt
+
+# bus-injection verification output (verify_ercot_bus_injection.py), regenerable per timestamp
+fast_scan/station_injection/output/*_20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9].csv
