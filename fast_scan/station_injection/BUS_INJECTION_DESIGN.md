@@ -213,3 +213,11 @@ a later step over this table, not part of this build.
 - SQL structure, temp-table count (at most V2's two), clustering, and performance.
 - Exact matching order and guards inside the name rules, as long as the facts above hold.
 - Whether the map build is one SQL script or a proc.
+
+## 2026-11-30 state
+
+- Orientation: after the 2026-11-25 reload every one of the 214 CIM files with a line export has export FROM = SE from-end (two-station devices, share 1.000 in all but files 399/400/405/406/408 at 0.99975 to 0.99987, one or two devices reversed) and `FROMTERMINALNEAR` equal to that rule (flag-based share identical). Same-station devices: exactly one near end, always the FROM end (92,946 of 92,946). Decision 6 stands unchanged; the map proves the convention per window and records it in `CONVENTIONSHARE`.
+- Windings: `FROMNUM`/`TONUM` are now the real bus (no unknown bus in files 387 to 408 against line ends and nodes); the 9xxxxx split-bus numbers moved to `FROMPROCESSEDNUM`/`TOPROCESSEDNUM` (58 in file 387, 62 in 408). The map uses `FROMNUM`; `WINDINGBUSUNKNOWN` therefore fires on 0 devices.
+- Data ends: `ISOERCOTSEBRANCH` and `ISOERCOTSEBRANCHDEVICE` stop at 2026-09-30 23:57, `ERCOTSTATIONINJECTION` at 2026-09-18 23:57. No SE flow exists after file 408 came into force. A window after the last SE device end uses the devices alive at that end.
+- Redacted lines follow decision 8 (two different stations); the 61 same-station series compensators at 69 kV and above in file 387 are not listed.
+- V2 books only one end of non-PAR same-kV transformers (LARDVFT_VFT_1); the bus table books both.
