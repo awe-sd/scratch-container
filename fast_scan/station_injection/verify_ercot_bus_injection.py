@@ -31,6 +31,7 @@ BUS_SQL = HERE / "sp_load_ercot_bus_injection.sql"
 V2_SQL = HERE / "sp_load_ercot_station_injection_v2.sql"
 OUT_DIR = HERE / "output"
 MAP_TABLE = "AWDEV.ERCOTRT.ERCOTSEBRANCHBUSMAP"
+WINDOW_VIEW = "AWDEV.ERCOTRT.ERCOTBUSINJECTIONWINDOW"
 TOLERANCE_MW = 1.0
 
 
@@ -91,6 +92,20 @@ def bind_cimfile(select_text, cimfileid):
     return select_text.replace(":P_CIMFILEID", "NULL" if cimfileid is None else str(int(cimfileid)))
 
 
+def window_cte():
+    """BUSWINDOW AS (<the view's SELECT>): the one window definition, read out of the .sql file."""
+    text = pe.strip_line_comments(BUS_SQL.read_text())
+    m = re.search(rf"CREATE\s+OR\s+REPLACE\s+VIEW\s+{re.escape(WINDOW_VIEW)}\s+AS\s*(SELECT.*?);", text, re.S | re.I)
+    if not m:
+        raise pe.ProcExtractionError("window view not found")
+    return f"BUSWINDOW AS ({m.group(1).strip()})"
+
+
+def use_window_cte(sql):
+    """Replace the window view by the BUSWINDOW CTE (the view does not exist before the owner creates it)."""
+    return sql.replace(WINDOW_VIEW, "BUSWINDOW")
+
+
 def map_columns():
     body = proc_dollar_body(BUS_SQL.read_text(), "SP_BUILD_ERCOT_BUS_INJECTION_MAP")
     return insert_columns(body, MAP_TABLE)
@@ -128,7 +143,7 @@ def prototype_leg_sql(ts, cimfileid):
     flow, chain = loader_leg_query(ts, use_map_table=False)
     chain = chain.replace(MAP_TABLE, "MAPSEL")
     prefix = f"{flow},\n{map_cte(cimfileid)}"
-    return splice_ctes(prefix, chain) + "\nSELECT * FROM LEGFLOW"
+    return use_window_cte(splice_ctes(f"{window_cte()},\n{prefix}", chain) + "\nSELECT * FROM LEGFLOW")
 
 
 def prototype_bus_sql(ts, cimfileid):
@@ -136,12 +151,29 @@ def prototype_bus_sql(ts, cimfileid):
     body = proc_dollar_body(BUS_SQL.read_text(), "SP_LOAD_ERCOT_BUS_INJECTION")
     sel = insert_select(body, "AWDEV.ERCOTRT.ERCOTBUSINJECTION").replace(MAP_TABLE, "MAPSEL")
     flow, _ = loader_leg_query(ts, use_map_table=False)
-    return splice_ctes(f"{flow},\n{map_cte(cimfileid)}", sel)
+    return use_window_cte(splice_ctes(f"{window_cte()},\n{flow},\n{map_cte(cimfileid)}", sel))
 
 
 def table_leg_sql(ts):
     flow, chain = loader_leg_query(ts, use_map_table=True)
     return splice_ctes(flow, chain) + "\nSELECT * FROM LEGFLOW"
+
+
+def dropped_subquery():
+    """The loader's own dropped-flow subquery (rows: TS, BRANCHDEVICEID, KIND, DMW, TSSUM)."""
+    body = proc_dollar_body(BUS_SQL.read_text(), "SP_LOAD_ERCOT_BUS_INJECTION")
+    i = body.index("INTO :v_nomap_n")
+    j = body.index("FROM (", i) + len("FROM ")
+    return body[j: pe._balanced_paren_end(body, j) + 1]
+
+
+def dropped_sql(ts, cimfileid, use_map_table):
+    flow, _ = loader_leg_query(ts, use_map_table)
+    sub = dropped_subquery()
+    if use_map_table:
+        return f"WITH {flow}\nSELECT * FROM {sub}"
+    sub = sub.replace(MAP_TABLE, "MAPSEL")
+    return use_window_cte(f"WITH {window_cte()},\n{flow},\n{map_cte(cimfileid)}\nSELECT * FROM {sub}")
 
 
 def v2_terminal_sql(ts):
@@ -154,12 +186,12 @@ def v2_terminal_sql(ts):
 
 
 # ---------------------------------------------------------------------------
-# Pure comparison logic
+# Pure comparison and placement-check logic (no database)
 # ---------------------------------------------------------------------------
 def attach_v2(legs, v2):
     """Add V2KV (station-loader kV for the leg) and INV2 (the station loader books this leg at all).
 
-    A FROM leg matches the device's USE_FROMMW row; a TO leg matches the device's TO rows at the leg's station.
+    A FROM leg matches the device's USE_FROMMW row; a TO leg matches the device's TO rows at the leg's SE station.
     """
     legs = legs.copy()
     v2 = v2.copy()
@@ -171,6 +203,28 @@ def attach_v2(legs, v2):
     legs["V2KV"] = legs.V2KV_F.where(legs.SIDE == "FROM", legs.V2KV_T)
     legs["INV2"] = legs.V2KV.notna()
     return legs.drop(columns=["V2KV_F", "V2KV_T", "STATIONNAME"])
+
+
+def build_bus_dim(seg, win):
+    """Independent bus dimension from the CIM tables: line ends first, then non-star windings.
+
+    seg columns F, T, FS, TS, FK, TK (bus numbers, stations, kV of each end); win columns B, STATION, NOMINALKV.
+    Returns a frame indexed by bus number with BUSSTATION, BUSKV.
+    """
+    ends = pd.concat([seg[["F", "FS", "FK"]].set_axis(["B", "S", "K"], axis=1),
+                      seg[["T", "TS", "TK"]].set_axis(["B", "S", "K"], axis=1),
+                      win[["B", "STATION", "NOMINALKV"]].set_axis(["B", "S", "K"], axis=1)], ignore_index=True)
+    ends = ends.dropna(subset=["B"]).drop_duplicates("B", keep="first")
+    return ends.set_index("B").rename(columns={"S": "BUSSTATION", "K": "BUSKV"})
+
+
+def attach_bus_dim(legs, dim):
+    """BUSSTATION/BUSKV of the assigned bus from the CIM dimension; falls back to the SE label when the bus is not in it."""
+    legs = legs.merge(dim, left_on="BUSNUMBER", right_index=True, how="left")
+    legs["IN_DIM"] = legs.BUSSTATION.notna()
+    legs["BUSSTATION"] = legs.BUSSTATION.fillna(legs.STATION)
+    legs["BUSKV"] = legs.BUSKV.fillna(legs.KV)
+    return legs
 
 
 def compare(new, old, keys, new_col="BUS_MW", old_col="OLD_MW", tol=TOLERANCE_MW):
@@ -197,25 +251,134 @@ def summarize(cmp_df, label):
 
 def classify_not_in_v2(legs, devinfo):
     """Legs the station loader does not book, with a reason per device: PAR, other transformer, other."""
-    gone = legs[~legs.INV2].merge(devinfo, on="BRANCHDEVICEID", how="left")
+    keep = [c for c in devinfo.columns if c == "BRANCHDEVICEID" or c not in legs.columns]
+    gone = legs[~legs.INV2].merge(devinfo[keep], on="BRANCHDEVICEID", how="left")
     gone["REASON"] = "OTHER"
     gone.loc[gone.BRANCHDEVICETYPE == "Transformer", "REASON"] = "TRANSFORMER_NOT_PAR"
     gone.loc[gone.ISPAR.fillna(False).astype(bool), "REASON"] = "PAR"
     return gone
 
 
-def explain_station(cmp_df, gone):
-    """Cause per station above tolerance: the legs the station loader leaves out explain it, or not."""
+def explain(cmp_df, gone, keys):
+    """Cause per key above tolerance: the legs the station loader leaves out explain it, or not."""
     out = cmp_df[~cmp_df.WITHIN_TOL].copy()
-    gap = gone.groupby("STATION")["MW"].sum() if len(gone) else pd.Series(dtype=float)
-    why = gone.groupby("STATION")["REASON"].agg(lambda r: "+".join(sorted(set(r)))) if len(gone) else pd.Series(dtype=object)
-    out["NOT_IN_V2_MW"] = out.STATION.map(gap).fillna(0.0)
-    out["NOT_IN_V2_REASON"] = out.STATION.map(why).fillna("")
+    if len(gone):
+        gap = gone.groupby(keys)["MW"].sum().rename("NOT_IN_V2_MW")
+        why = gone.groupby(keys)["REASON"].agg(lambda r: "+".join(sorted(set(r)))).rename("NOT_IN_V2_REASON")
+        devs = gone.groupby(keys)["BRANCHDEVICENAME"].agg(lambda r: ",".join(sorted(set(map(str, r)))[:4])).rename("DEVICES")
+        out = out.merge(pd.concat([gap, why, devs], axis=1).reset_index(), on=keys, how="left")
+    else:
+        out["NOT_IN_V2_MW"], out["NOT_IN_V2_REASON"], out["DEVICES"] = 0.0, "", ""
+    out["NOT_IN_V2_MW"] = out.NOT_IN_V2_MW.fillna(0.0)
+    out["NOT_IN_V2_REASON"] = out.NOT_IN_V2_REASON.fillna("")
+    out["DEVICES"] = out.DEVICES.fillna("")
     out["RESIDUAL_MW"] = out.DIFF_MW - out.NOT_IN_V2_MW
-    explained = out.RESIDUAL_MW.abs().le(TOLERANCE_MW)
+    ok = out.RESIDUAL_MW.abs().le(TOLERANCE_MW)
     out["CAUSE"] = "UNEXPLAINED"
-    out.loc[explained, "CAUSE"] = "LEGS_NOT_IN_STATION_LOADER: " + out.NOT_IN_V2_REASON
+    out.loc[ok, "CAUSE"] = "LEGS_NOT_IN_STATION_LOADER: " + out.NOT_IN_V2_REASON
     return out
+
+
+def explain_station(cmp_df, gone):
+    return explain(cmp_df, gone, ["STATION"])
+
+
+def bus_degree_table(legs, seg):
+    """Per bus: net MW, SE line legs, transformer legs, CIM line-end degree."""
+    ends = pd.concat([seg["F"], seg["T"]]).dropna()
+    cimdeg = ends.value_counts().rename("CIMDEG")
+    g = legs.groupby("BUSNUMBER").agg(NET=("MW", "sum"), NLINE=("BRANCHDEVICETYPE", lambda s: int((s == "Line").sum())),
+                                      NXF=("BRANCHDEVICETYPE", lambda s: int((s == "Transformer").sum())))
+    g = g.join(cimdeg, how="outer")
+    g[["NET", "NLINE", "NXF", "CIMDEG"]] = g[["NET", "NLINE", "NXF", "CIMDEG"]].fillna(0)
+    return g
+
+
+def pure_switching(g, rn_buses, wind_buses):
+    """Buses with no resource node, no winding, no transformer leg, and every CIM line end carried by an SE device."""
+    idx = g.index
+    return g[(~idx.isin(rn_buses)) & (~idx.isin(wind_buses)) & (g.NXF == 0) & (g.NLINE == g.CIMDEG) & (g.NLINE >= 2)]
+
+
+def swapped_same_station_net(legs, same_station_ids):
+    """Per-bus net with the two ends of every same-station line device exchanged."""
+    sw = legs[["BRANCHDEVICEID", "SIDE", "BUSNUMBER", "MW"]].copy()
+    ss = sw[sw.BRANCHDEVICEID.isin(same_station_ids)]
+    piv = ss.pivot_table(index="BRANCHDEVICEID", columns="SIDE", values="BUSNUMBER", aggfunc="first")
+    if not {"FROM", "TO"} <= set(piv.columns):
+        return sw.groupby("BUSNUMBER").MW.sum()
+    is_from = sw.SIDE == "FROM"
+    m = sw.BRANCHDEVICEID.isin(piv.index)
+    sw.loc[m & is_from, "BUSNUMBER"] = sw.loc[m & is_from, "BRANCHDEVICEID"].map(piv["TO"])
+    sw.loc[m & ~is_from, "BUSNUMBER"] = sw.loc[m & ~is_from, "BRANCHDEVICEID"].map(piv["FROM"])
+    return sw.groupby("BUSNUMBER").MW.sum()
+
+
+def orientation_check(legs, same_station_ids, pure):
+    """Net at pure switching buses touched by same-station lines: as built versus those lines' ends swapped.
+
+    Pass: as-built p90 below the swapped p90 and as-built p50 not above the swapped p50 (n >= 20).
+    """
+    touched = set(legs[legs.BRANCHDEVICEID.isin(same_station_ids)].BUSNUMBER)
+    pt = pure[pure.index.isin(touched)]
+    sw = swapped_same_station_net(legs, same_station_ids).reindex(pt.index).abs()
+    built = pt.NET.abs()
+    res = {"n": len(pt), "built_p50": built.quantile(.5) if len(pt) else float("nan"), "built_p90": built.quantile(.9) if len(pt) else float("nan"),
+           "swapped_p50": sw.quantile(.5) if len(pt) else float("nan"), "swapped_p90": sw.quantile(.9) if len(pt) else float("nan")}
+    res["pass"] = bool(len(pt) >= 20 and res["built_p90"] < res["swapped_p90"] and res["built_p50"] <= res["swapped_p50"])
+    return res
+
+
+def kcl_check(dim, g, rn_buses, wind_buses, loadgen_stations, limit_mw=1.0):
+    """Net per (station, kV) group of buses when the whole group is pure switching (couplers are not in the SE feed).
+
+    A group qualifies when none of its buses has a resource node, winding or transformer leg, every CIM line end on it is carried
+    by an SE device, and its station has no load or generator definition (loads are not in the CIM node table).
+    Pass: median |group net| below 1 MW with at least 20 groups. p90 / p99 / max are reported, not gated: loads missing from the
+    definitions leave a tail (large industrial taps), which is why the gate is the median.
+    """
+    d = dim.copy()
+    d["KVR"] = d.BUSKV.round(1)
+    d = d.join(g[["NET", "NLINE", "NXF", "CIMDEG"]]).fillna({"NET": 0, "NLINE": 0, "NXF": 0, "CIMDEG": 0})
+    d["IMPURE"] = (d.index.isin(rn_buses) | d.index.isin(wind_buses) | (d.NXF > 0) | (d.NLINE != d.CIMDEG)
+                   | d.BUSSTATION.isin(loadgen_stations))
+    grp = d.groupby(["BUSSTATION", "KVR"]).agg(NBUS=("NET", "size"), NET=("NET", "sum"), NLINE=("NLINE", "sum"), IMPURE=("IMPURE", "max"))
+    ok = grp[(~grp.IMPURE.astype(bool)) & (grp.NLINE >= 2)]
+    a = ok.NET.abs()
+    res = {"groups": len(ok), "multi_bus_groups": int((ok.NBUS > 1).sum()), "p50": a.quantile(.5) if len(ok) else float("nan"),
+           "p90": a.quantile(.9) if len(ok) else float("nan"), "p99": a.quantile(.99) if len(ok) else float("nan"),
+           "max": a.max() if len(ok) else float("nan")}
+    res["pass"] = bool(len(ok) >= 20 and res["p50"] < limit_mw)
+    return res, ok.assign(A=a).sort_values("A", ascending=False).head(5)
+
+
+def generator_sign_check(legs, dev, gen_buses, min_mw=20.0, min_share=0.75):
+    """Same-station lines with a generator-terminal bus at exactly one end: MW at that end (flow from the bus into the lead).
+
+    gen_buses: buses with a transformer winding and no two-station line. Independent of which end the feed calls FROM.
+    Leads with |MW| >= min_mw. Storage charging and auxiliary load put some below zero, so one snapshot is gated at 0.75, not 0.9
+    (a lead with its ends swapped would give a share near 0.2). At least 10 leads.
+    """
+    ss = set(dev[(dev.BRANCHDEVICETYPE == "Line") & (dev.FROMSTATIONNAME == dev.TOSTATIONNAME)].BRANCHDEVICEID)
+    x = legs[legs.BRANCHDEVICEID.isin(ss)].copy()
+    x["GEN"] = x.BUSNUMBER.isin(gen_buses)
+    cnt = x.groupby("BRANCHDEVICEID").GEN.agg(["sum", "size"])
+    one = cnt[(cnt["sum"] == 1) & (cnt["size"] == 2)].index
+    f = x[x.BRANCHDEVICEID.isin(one) & x.GEN]
+    f = f[f.MW.abs() >= min_mw]
+    pos = int((f.MW > 0).sum())
+    res = {"n": len(f), "positive": pos, "share": pos / len(f) if len(f) else float("nan")}
+    res["pass"] = bool(len(f) >= 10 and res["share"] >= min_share)
+    return res, f[f.MW <= 0]
+
+
+def summarize_dropped(dropped):
+    """dropped rows (BRANCHDEVICEID, KIND, DMW) -> (rows no map, |MW| no map, rows null end, |MW| null end, total |MW|)."""
+    if dropped.empty:
+        return {"nomap_rows": 0, "nomap_mw": 0.0, "nullend_rows": 0, "nullend_mw": 0.0, "total_mw": 0.0}
+    nm, ne = dropped[dropped.KIND == "NOMAP"], dropped[dropped.KIND == "NULLEND"]
+    return {"nomap_rows": len(nm), "nomap_mw": float(nm.DMW.sum()), "nullend_rows": len(ne), "nullend_mw": float(ne.DMW.sum()),
+            "total_mw": float(dropped.DMW.sum())}
 
 
 # ---------------------------------------------------------------------------
@@ -229,81 +392,146 @@ def q(sql):
 
 
 def window_cimfile(ts):
-    df = q(f"SELECT MIN(CIMFILEID) AS C FROM AWDEV.ERCOTRT.ERCOTCIMEFFECTIVEDATE "
-           f"WHERE EFFECTIVE_FROM = (SELECT MAX(EFFECTIVE_FROM) FROM AWDEV.ERCOTRT.ERCOTCIMEFFECTIVEDATE WHERE EFFECTIVE_FROM <= '{ts}')")
+    df = q(f"WITH {window_cte()} SELECT CIMFILEID AS C FROM BUSWINDOW WHERE '{ts}' >= EFFECTIVE_FROM AND '{ts}' < EFFECTIVE_TO")
     return int(df.C.iloc[0])
 
 
-def run(ts, source, out_dir):
+def cim_inputs(files):
+    lf, wf, nf = files
+    seg = q(f"SELECT TRY_TO_NUMBER(FROMNUM) AS F, TRY_TO_NUMBER(TONUM) AS T, FROMSTATION AS FS, TOSTATION AS TS, FROMKV AS FK, TOKV AS TK "
+            f"FROM AWDEV.ERCOTRT.ERCOTLINESEGMENT WHERE CIMFILEID = {lf}")
+    win = q(f"SELECT TRY_TO_NUMBER(FROMNUM) AS B, STATION, NOMINALKV FROM AWDEV.ERCOTRT.ERCOTTRANSFORMERWINDING "
+            f"WHERE CIMFILEID = {wf} AND NOMINALKV <> 1")
+    rn = set(q(f"SELECT DISTINCT PSSEBUSNUMBER AS B FROM AW.DBO.CIMCONNODE WHERE CIMFILEID = {nf} AND NAME_RESOURCENODE IS NOT NULL").B) if nf else None
+    return seg, win, rn
+
+
+def source_files(cim):
+    df = q(use_window_cte(f"WITH {window_cte()},\n{map_cte(cim)}\nSELECT DISTINCT LINEFILEID, WINDINGFILEID, NODEFILEID FROM MAPSEL"))
+    r = df.iloc[0]
+    return int(r.LINEFILEID), int(r.WINDINGFILEID), (None if pd.isna(r.NODEFILEID) else int(r.NODEFILEID))
+
+
+def run(ts, source, out_dir, check_loader_select=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     tag = ts.replace(" ", "_").replace(":", "")
     cim = window_cimfile(ts)
     print(f"[{ts}] CIM window file {cim}, source {source}")
     legs = q(prototype_leg_sql(ts, cim) if source == "prototype" else table_leg_sql(ts))
-    if source == "prototype":
+    if source == "prototype" and check_loader_select:
         bus = q(prototype_bus_sql(ts, cim))
         bus.columns = ["TS", "CIMFILEID", "BUSNUMBER", "BUSNAME", "STATION", "KV", "MW"]
-        by_bus = legs.groupby("BUSNUMBER")["MW"].sum()
-        drift = (bus.set_index("BUSNUMBER")["MW"] - by_bus).abs().max()
+        drift = (bus.set_index("BUSNUMBER")["MW"] - legs.groupby("BUSNUMBER")["MW"].sum()).abs().max()
         print(f"  loader SELECT: {len(bus)} bus rows, {bus.CIMFILEID.nunique()} CIMFILEID, max |bus sum - leg sum| {drift:.6f} MW")
-        bus.to_csv(out_dir / f"bus_{tag}.csv", index=False)
     if source == "table":
         bus = q(f"SELECT BUSNUMBER, NMMSSTATIONCODE AS STATION, KVLEVEL, NETINJECTIONMW AS MW FROM AWDEV.ERCOTRT.ERCOTBUSINJECTION "
                 f"WHERE \"TIMESTAMP\" = '{ts}'")
-        drift = abs(bus.MW.sum() - legs.MW.sum())
-        print(f"  table vs rebuilt legs: bus rows {len(bus)}, sum diff {drift:.6f} MW")
+        drift = (bus.set_index("BUSNUMBER")["MW"] - legs.groupby("BUSNUMBER")["MW"].sum()).abs().max()
+        print(f"  table vs rebuilt legs: {len(bus)} bus rows, max |bus sum - leg sum| {drift:.6f} MW")
     old = q(f"SELECT NMMSSTATIONCODE AS STATION, KVLEVEL, NETINJECTIONMW AS MW FROM AW.DBO.ERCOTSTATIONINJECTION "
             f"WHERE \"TIMESTAMP\" = '{ts}'")
     if old.empty:
         raise SystemExit(f"no ERCOTSTATIONINJECTION rows at {ts}")
-    v2 = q(v2_terminal_sql(ts))
-    legs = attach_v2(legs, v2)
+    old = old.assign(KVLEVEL=old.KVLEVEL.round(2))
+    dev = q("SELECT d.BRANCHDEVICEID, d.BRANCHDEVICENAME, d.BRANCHDEVICETYPE, d.FROMSTATIONNAME, d.TOSTATIONNAME, d.KVLEVEL AS DEVICEKV, "
+            "EXISTS (SELECT 1 FROM AW.DBO.PARERCOTSTATION p WHERE p.STATION = d.FROMSTATIONNAME AND p.TRANSFORMERENDNAME = d.TRANSFORMERENDNAME) AS ISPAR "
+            "FROM AW.DBO.ISOERCOTSEBRANCHDEVICE d")
+    files = source_files(cim) if source == "prototype" else None
+    if files is None:
+        mf = q(f"SELECT DISTINCT LINEFILEID, WINDINGFILEID, NODEFILEID FROM {MAP_TABLE} WHERE CIMFILEID = {cim}").iloc[0]
+        files = (int(mf.LINEFILEID), int(mf.WINDINGFILEID), None if pd.isna(mf.NODEFILEID) else int(mf.NODEFILEID))
+    seg, win, rn = cim_inputs(files)
+    dim = build_bus_dim(seg, win)
+    legs = attach_bus_dim(legs, dim)
+    legs = legs.merge(dev[["BRANCHDEVICENAME", "BRANCHDEVICETYPE", "FROMSTATIONNAME", "TOSTATIONNAME", "BRANCHDEVICEID"]], on="BRANCHDEVICEID", how="left")
+    legs = attach_v2(legs, q(v2_terminal_sql(ts)))
     legs.to_csv(out_dir / f"legs_{tag}.csv", index=False)
 
-    station = compare(legs, old, ["STATION"])
-    in_v2 = legs[legs.INV2]
+    drop = q(dropped_sql(ts, cim, source == "table")).rename(columns=str.upper)
+    dsum = summarize_dropped(drop)
+    drop_dev = drop.merge(dev[["BRANCHDEVICEID", "BRANCHDEVICENAME", "BRANCHDEVICETYPE"]], on="BRANCHDEVICEID", how="left").sort_values("DMW", ascending=False)
+    drop_dev.to_csv(out_dir / f"dropped_{tag}.csv", index=False)
+
+    mism = legs[(legs.IN_DIM) & (legs.BUSSTATION != legs.STATION)]
+    new = legs.assign(STATION=legs.BUSSTATION)
+    new["KVLEVEL"] = legs.BUSKV.round(2)
+    gone = classify_not_in_v2(new, dev[["BRANCHDEVICEID", "ISPAR"]])
+    in_v2 = new[new.INV2]
+
+    station = compare(new, old, ["STATION"])
     station_v2 = compare(in_v2, old, ["STATION"], new_col="BUS_V2LEGS_MW")
-    ids = ",".join(str(int(i)) for i in legs[~legs.INV2].BRANCHDEVICEID.unique()) or "NULL"
-    devinfo = q(f"SELECT d.BRANCHDEVICEID, d.BRANCHDEVICENAME, d.BRANCHDEVICETYPE, d.FROMSTATIONNAME, d.TOSTATIONNAME, d.KVLEVEL AS DEVICEKV, "
-                f"EXISTS (SELECT 1 FROM AW.DBO.PARERCOTSTATION p WHERE p.STATION = d.FROMSTATIONNAME AND p.TRANSFORMERENDNAME = d.TRANSFORMERENDNAME) AS ISPAR "
-                f"FROM AW.DBO.ISOERCOTSEBRANCHDEVICE d WHERE d.BRANCHDEVICEID IN ({ids})")
-    gone = classify_not_in_v2(legs, devinfo)
+    kv_raw = compare(new, old, ["STATION", "KVLEVEL"])
+    rek_all = new.assign(KVLEVEL=new.V2KV.fillna(new.KVLEVEL).round(2))
+    kv_rekey_all = compare(rek_all, old, ["STATION", "KVLEVEL"], new_col="BUS_REKEYED_MW")
+    kv_rekey_v2 = compare(rek_all[rek_all.INV2], old, ["STATION", "KVLEVEL"], new_col="BUS_V2LEGS_REKEYED_MW")
+    gone_rek = gone.assign(KVLEVEL=gone.V2KV.fillna(gone.KVLEVEL).round(2))
+    st_exc = explain(station, gone, ["STATION"])
+    kv_exc = explain(kv_rekey_all, gone_rek, ["STATION", "KVLEVEL"])
+    for name, df in [("station", station), ("station_v2legs", station_v2), ("stationkv_raw", kv_raw), ("stationkv_rekeyed", kv_rekey_all),
+                     ("stationkv_rekeyed_v2legs", kv_rekey_v2), ("station_exceptions", st_exc), ("stationkv_exceptions", kv_exc)]:
+        df.to_csv(out_dir / f"{name}_{tag}.csv", index=False)
     gone.to_csv(out_dir / f"legs_not_in_station_loader_{tag}.csv", index=False)
-    station_cause = explain_station(station, gone)
-    station.to_csv(out_dir / f"station_{tag}.csv", index=False)
-    station_cause.to_csv(out_dir / f"station_exceptions_{tag}.csv", index=False)
-    station_v2.to_csv(out_dir / f"station_v2legs_{tag}.csv", index=False)
 
-    raw_new = legs.assign(KVLEVEL=legs.KV.round(2))
-    kv_raw = compare(raw_new, old.assign(KVLEVEL=old.KVLEVEL.round(2)), ["STATION", "KVLEVEL"])
-    kv_raw.to_csv(out_dir / f"stationkv_raw_{tag}.csv", index=False)
-    rek = in_v2.assign(KVLEVEL=in_v2.V2KV.round(2))
-    kv_rekey = compare(rek, old.assign(KVLEVEL=old.KVLEVEL.round(2)), ["STATION", "KVLEVEL"], new_col="BUS_V2LEGS_REKEYED_MW")
-    kv_rekey.to_csv(out_dir / f"stationkv_rekeyed_{tag}.csv", index=False)
-    rek_all = legs.assign(KVLEVEL=legs.V2KV.fillna(legs.KV).round(2))
-    kv_rekey_all = compare(rek_all, old.assign(KVLEVEL=old.KVLEVEL.round(2)), ["STATION", "KVLEVEL"], new_col="BUS_ALLLEGS_REKEYED_MW")
-    kv_rekey_all.to_csv(out_dir / f"stationkv_rekeyed_allegs_{tag}.csv", index=False)
-
-    rows = [summarize(station, "station, all bus legs"), summarize(station_v2, "station, legs the station loader books"),
-            summarize(kv_raw, "station-kV raw"), summarize(kv_rekey_all, "station-kV re-keyed, all legs"),
-            summarize(kv_rekey, "station-kV re-keyed, legs the station loader books")]
+    rows = [summarize(station, "station (bus-derived), all legs"), summarize(station_v2, "station (bus-derived), legs the station loader books"),
+            summarize(kv_raw, "station-kV raw (bus-derived)"), summarize(kv_rekey_all, "station-kV re-keyed by the station loader's rule, all legs"),
+            summarize(kv_rekey_v2, "station-kV re-keyed, legs the station loader books")]
     summary = pd.DataFrame(rows)
     summary["timestamp"] = ts
-    summary["bus_rows"] = legs.groupby(["BUSNUMBER"]).ngroups
+    summary["bus_rows"] = legs.BUSNUMBER.nunique()
     summary["system_sum_bus_MW"] = round(legs.MW.sum(), 3)
     summary["system_sum_old_MW"] = round(old.MW.sum(), 3)
     summary["old_rows"] = len(old)
-    summary.to_csv(out_dir / f"summary_{tag}.csv", index=False)
+    print("  station / station-kV groups are the CIM station and kV of the ASSIGNED BUS; only the sub-69 kV re-key and the PAR / non-booked-leg")
+    print("  explanation use the station loader's TERMINAL rule applied to devices.")
     print(summary.drop(columns=["timestamp"]).to_string(index=False))
-    print(f"  stations in bus only: {sorted(set(legs.STATION) - set(old.STATION))}")
-    print(f"  stations in old only: {sorted(set(old.STATION) - set(legs.STATION))}")
+    print(f"  legs {len(legs)}; bus not in CIM dimension: {int((~legs.IN_DIM).sum())}; bus station differs from SE station: {len(mism)} legs, |MW| {mism.MW.abs().sum():.3f}")
+    if len(mism):
+        print(mism[["BRANCHDEVICENAME", "SIDE", "STATION", "BUSSTATION", "BUSNUMBER", "MW"]].head(10).to_string(index=False))
+    print(f"  methods: {legs.groupby(['MATCHMETHOD', 'ORIENTATIONMETHOD']).size().to_dict()}")
+    print(f"  stations in bus only: {sorted(set(new.STATION) - set(old.STATION))}; in old only: {sorted(set(old.STATION) - set(new.STATION))}")
     if len(gone):
         print("  legs the station loader does not book, by reason:")
         print(gone.groupby("REASON").agg(legs=("MW", "size"), devices=("BRANCHDEVICEID", "nunique"), MW=("MW", "sum")).round(3).to_string())
-    if len(station_cause):
-        print("  station exceptions above 1 MW:")
-        print(station_cause[["STATION", "BUS_MW", "OLD_MW", "DIFF_MW", "NOT_IN_V2_MW", "RESIDUAL_MW", "CAUSE"]].to_string(index=False))
-    return summary
+    for lab, exc, cols in [("station", st_exc, ["STATION"]), ("station-kV (re-keyed, all legs)", kv_exc, ["STATION", "KVLEVEL"])]:
+        if len(exc):
+            print(f"  {lab} exceptions above 1 MW:")
+            print(exc[cols + ["BUS_MW" if "BUS_MW" in exc else "BUS_REKEYED_MW", "OLD_MW", "DIFF_MW", "NOT_IN_V2_MW", "RESIDUAL_MW", "DEVICES", "CAUSE"]].to_string(index=False))
+    print(f"  dropped flow: no map row {dsum['nomap_rows']} rows {dsum['nomap_mw']:.3f} |MW|; null bus end {dsum['nullend_rows']} rows "
+          f"{dsum['nullend_mw']:.3f} |MW|; total {dsum['total_mw']:.3f} |MW| ({'WARN' if dsum['total_mw'] > 1 else 'ok'})")
+    if dsum["total_mw"] > 1:
+        print(drop_dev.head(10)[["BRANCHDEVICENAME", "BRANCHDEVICETYPE", "KIND", "DMW"]].to_string(index=False))
+
+    # placement checks that can fail
+    wind_buses = set(win.B.dropna())
+    g = bus_degree_table(legs, seg)
+    results = {}
+    if rn is None:
+        print("  placement checks (i) (ii): NOT EVALUATED, no node file (no resource-node information) for this window")
+    else:
+        pure = pure_switching(g, rn, wind_buses)
+        dsame = dev[(dev.BRANCHDEVICETYPE == "Line") & (dev.FROMSTATIONNAME == dev.TOSTATIONNAME)].BRANCHDEVICEID
+        o = orientation_check(legs, set(dsame), pure)
+        results["orientation"] = o
+        print(f"  check (i) same-station orientation, pure switching buses touched by same-station lines n={o['n']}: |net| as built p50 {o['built_p50']:.2f} "
+              f"p90 {o['built_p90']:.2f}; ends swapped p50 {o['swapped_p50']:.2f} p90 {o['swapped_p90']:.2f} -> {'PASS' if o['pass'] else 'FAIL'}")
+        lg = set(q("SELECT DISTINCT s.STATIONNAME FROM AWDEV.ERCOTRT.ERCOTRTPSSELDDEF l JOIN AWDEV.ERCOTRT.ERCOTRTPSSESTATION s ON s.ERCOTRTPSSESTATIONID = l.STATIONID "
+                   "UNION SELECT DISTINCT s.STATIONNAME FROM AWDEV.ERCOTRT.ERCOTRTPSSEGNDEF g JOIN AWDEV.ERCOTRT.ERCOTRTPSSESTATION s ON s.ERCOTRTPSSESTATIONID = g.STATIONID").STATIONNAME)
+        k, worst = kcl_check(dim, g, rn, wind_buses, lg)
+        results["kcl"] = k
+        print(f"  check (ii) KCL per station-kV group of pure switching buses: groups {k['groups']} (multi-bus {k['multi_bus_groups']}), |net| p50 {k['p50']:.2f} "
+              f"p90 {k['p90']:.2f} p99 {k['p99']:.2f} max {k['max']:.2f} (pass median < 1 MW; tail = loads not in the definitions) -> {'PASS' if k['pass'] else 'FAIL'}")
+        if not k["pass"]:
+            print(worst.to_string())
+    two = seg[seg.FS != seg.TS]
+    gen_buses = wind_buses - (set(two.F.dropna()) | set(two.T.dropna()))
+    gs, gbad = generator_sign_check(legs, dev, gen_buses)
+    results["generator_sign"] = gs
+    print(f"  check (iii) generator-terminal sign: same-station leads with a winding bus (no two-station line) at one end, |MW| >= 20: n={gs['n']}, "
+          f"MW at that end > 0 share {gs['share']:.3f} (pass >= 0.75) -> {'PASS' if gs['pass'] else 'FAIL'}")
+    if len(gbad):
+        print("    negative: " + ", ".join(f"{r.BRANCHDEVICENAME} {r.MW:.0f}" for r in gbad.head(8).itertuples()))
+    summary.to_csv(out_dir / f"summary_{tag}.csv", index=False)
+    return summary, results, dsum
 
 
 def main():
@@ -311,9 +539,10 @@ def main():
     ap.add_argument("--timestamp", required=True, action="append", help="flow timestamp, e.g. '2026-09-05 12:57:00' (repeatable)")
     ap.add_argument("--source", choices=["prototype", "table"], default="prototype")
     ap.add_argument("--out", default=str(OUT_DIR))
+    ap.add_argument("--check-loader-select", action="store_true", help="also run the loader's complete INSERT SELECT (prototype only)")
     a = ap.parse_args()
     for ts in a.timestamp:
-        run(ts, a.source, Path(a.out))
+        run(ts, a.source, Path(a.out), a.check_loader_select)
 
 
 if __name__ == "__main__":

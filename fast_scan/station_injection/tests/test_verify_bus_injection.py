@@ -26,7 +26,8 @@ def test_map_columns_match_select_width():
 def test_leg_query_splices_flow_map_and_loader_ctes_once():
     sql = v.prototype_leg_sql("2026-09-05 12:57:00", 387)
     assert sql.upper().count("\nWITH ") == 0
-    assert sql.startswith("WITH TMP_FLOW AS") and "MAPSEL (CIMFILEID" in sql
+    assert sql.startswith("WITH BUSWINDOW AS") and "TMP_FLOW AS" in sql and "MAPSEL (CIMFILEID" in sql
+    assert "ERCOTBUSINJECTIONWINDOW" not in sql
     assert "FROM AWDEV.ERCOTRT.ERCOTSEBRANCHBUSMAP" not in sql and "JOIN AWDEV.ERCOTRT.ERCOTSEBRANCHBUSMAP" not in sql
     assert sql.rstrip().endswith("SELECT * FROM LEGFLOW")
     assert '"TIMESTAMP" = \'2026-09-05 12:57:00\'' in sql
@@ -82,7 +83,8 @@ def test_attach_v2_matches_from_by_device_and_to_by_device_and_station():
 
 
 def test_classification_and_station_cause():
-    legs = pd.DataFrame({"BRANCHDEVICEID": [10, 11], "STATION": ["P", "L"], "MW": [0.2, 25.0], "INV2": [False, False]})
+    legs = pd.DataFrame({"BRANCHDEVICEID": [10, 11], "STATION": ["P", "L"], "MW": [0.2, 25.0], "INV2": [False, False],
+                         "BRANCHDEVICENAME": ["PS1", "VFT"]})
     dev = pd.DataFrame({"BRANCHDEVICEID": [10, 11], "BRANCHDEVICETYPE": ["Transformer", "Transformer"], "ISPAR": [True, False]})
     gone = v.classify_not_in_v2(legs, dev)
     assert gone.set_index("STATION").REASON.to_dict() == {"P": "PAR", "L": "TRANSFORMER_NOT_PAR"}
@@ -90,3 +92,94 @@ def test_classification_and_station_cause():
                            "WITHIN_TOL": [False, False], "STATUS": ["BOTH", "BOTH"]})
     out = v.explain_station(cmp_df, gone).set_index("STATION")
     assert out.loc["L", "CAUSE"].startswith("LEGS_NOT_IN_STATION_LOADER") and out.loc["Z", "CAUSE"] == "UNEXPLAINED"
+
+
+def test_single_window_definition_used_everywhere():
+    text = v.BUS_SQL.read_text()
+    assert text.count("MIN(CIMFILEID)") == 0 and "P_LOOKBACK" not in text
+    assert "CURRENT_DATE" not in text and "CURRENT_TIMESTAMP()::" not in text
+    for proc in ("SP_BUILD_ERCOT_BUS_INJECTION_MAP", "SP_LOAD_ERCOT_BUS_INJECTION", "SP_REFRESH_ERCOT_BUS_INJECTION"):
+        assert "ERCOTCIMEFFECTIVEDATE" not in v.proc_dollar_body(text, proc)
+    cte_text = v.window_cte()
+    assert cte_text.startswith("BUSWINDOW AS (") and "HASLINES DESC" in cte_text and "ROW_NUMBER" in cte_text
+
+
+def test_refresh_has_no_cursor_call_into_loop_variable_pattern():
+    body = v.proc_dollar_body(v.BUS_SQL.read_text(), "SP_REFRESH_ERCOT_BUS_INJECTION")
+    assert ":r." not in body and "CURSOR" not in body.upper()
+    assert "P_FIRST_DATE" in body and "nothing new" in body
+
+
+def test_dropped_subquery_extracts_balanced_select():
+    sub = v.dropped_subquery()
+    assert sub.startswith("(") and sub.endswith(")") and "TSSUM" in sub and "ERCOTSEBRANCHBUSMAP" in sub
+    assert "FROM MAPSEL" in v.dropped_sql("2026-09-05 12:57:00", 387, False) or "JOIN MAPSEL" in v.dropped_sql("2026-09-05 12:57:00", 387, False) \
+        or "LEFT JOIN MAPSEL" in v.dropped_sql("2026-09-05 12:57:00", 387, False)
+
+
+def test_summarize_dropped():
+    d = pd.DataFrame({"BRANCHDEVICEID": [1, 2, 3], "KIND": ["NOMAP", "NULLEND", "NULLEND"], "DMW": [3.0, 0.5, 0.25]})
+    s = v.summarize_dropped(d)
+    assert (s["nomap_rows"], s["nullend_rows"]) == (1, 2) and s["total_mw"] == pytest.approx(3.75)
+    assert v.summarize_dropped(d.iloc[0:0])["total_mw"] == 0.0
+
+
+def _seg():
+    return pd.DataFrame({"F": [1, 2, 2], "T": [2, 3, 4], "FS": ["A", "A", "A"], "TS": ["A", "A", "B"], "FK": [138.0] * 3, "TK": [138.0, 138.0, 69.0]})
+
+
+def test_bus_dim_lines_then_windings_and_attach():
+    win = pd.DataFrame({"B": [4, 9], "STATION": ["B", "C"], "NOMINALKV": [69.0, 13.8]})
+    dim = v.build_bus_dim(_seg(), win)
+    assert dim.loc[1, "BUSSTATION"] == "A" and dim.loc[9, "BUSSTATION"] == "C" and dim.loc[4, "BUSKV"] == 69.0
+    legs = pd.DataFrame({"BUSNUMBER": [1, 9, 77], "STATION": ["A", "X", "Z"], "KV": [138.0, 13.8, 5.0], "MW": [1.0, 2.0, 3.0]})
+    out = v.attach_bus_dim(legs, dim)
+    assert out.IN_DIM.tolist() == [True, True, False]
+    assert out.BUSSTATION.tolist() == ["A", "C", "Z"]
+    assert (out.BUSSTATION != out.STATION)[out.IN_DIM].tolist() == [False, True]
+
+
+def test_orientation_check_prefers_built_over_swapped():
+    n = 30
+    rows = []
+    for i in range(n):
+        a, b, c = 10 * i + 1, 10 * i + 2, 10 * i + 3
+        rows += [(f"L{i}", "FROM", a, 40.0), (f"L{i}", "TO", b, -40.0), (f"S{i}", "FROM", b, 40.0), (f"S{i}", "TO", c, -40.0)]
+    legs = pd.DataFrame(rows, columns=["BRANCHDEVICEID", "SIDE", "BUSNUMBER", "MW"]).assign(BRANCHDEVICETYPE="Line")
+    seg = pd.DataFrame({"F": [10 * i + 1 for i in range(n)] + [10 * i + 2 for i in range(n)], "T": [10 * i + 2 for i in range(n)] + [10 * i + 3 for i in range(n)]})
+    g = v.bus_degree_table(legs, seg)
+    pure = v.pure_switching(g, set(), set())
+    same = {f"S{i}" for i in range(n)}
+    res = v.orientation_check(legs, same, pure)
+    assert res["n"] == n and res["pass"] and res["built_p90"] < res["swapped_p90"]
+    bad = legs.copy()
+    sw = bad.BRANCHDEVICEID.isin(same)
+    bad.loc[sw, "BUSNUMBER"] = bad[sw].BUSNUMBER.map(lambda b: b + 1 if b % 10 == 2 else b - 1)
+    g2 = v.bus_degree_table(bad, seg)
+    res2 = v.orientation_check(bad, same, v.pure_switching(g2, set(), set()))
+    assert not res2["pass"]
+
+
+def test_kcl_groups_only_pure_and_reports_percentiles():
+    n = 25
+    idx = list(range(1, n + 1))
+    dim = pd.DataFrame({"BUSSTATION": [f"S{i}" for i in idx], "BUSKV": [138.0] * n}, index=idx)
+    g = pd.DataFrame({"NET": [0.1] * n, "NLINE": [2.0] * n, "NXF": [0.0] * n, "CIMDEG": [2.0] * n}, index=idx)
+    res, _ = v.kcl_check(dim, g, set(), set(), set())
+    assert res["groups"] == n and res["pass"] and res["p99"] == pytest.approx(0.1)
+    res2, _ = v.kcl_check(dim, g, {1, 2}, set(), {"S3"})
+    assert res2["groups"] == n - 3
+
+
+def test_generator_sign_check_independent_of_end_naming():
+    dev = pd.DataFrame({"BRANCHDEVICEID": list(range(20)), "BRANCHDEVICETYPE": "Line", "FROMSTATIONNAME": "S", "TOSTATIONNAME": "S"})
+    rows = []
+    for i in range(20):  # gen bus 100+i is the TO end for even devices, the FROM end for odd ones; it always pushes out
+        gen_side, other = ("TO", "FROM") if i % 2 == 0 else ("FROM", "TO")
+        rows += [(i, gen_side, 100 + i, 30.0), (i, other, 500 + i, -30.0)]
+    legs = pd.DataFrame(rows, columns=["BRANCHDEVICEID", "SIDE", "BUSNUMBER", "MW"])
+    res, bad = v.generator_sign_check(legs, dev, set(range(100, 120)))
+    assert res["n"] == 20 and res["share"] == 1.0 and res["pass"] and bad.empty
+    legs.loc[legs.BUSNUMBER < 200, "MW"] *= -1
+    legs.loc[legs.BUSNUMBER >= 200, "MW"] *= -1
+    assert not v.generator_sign_check(legs, dev, set(range(100, 120)))[0]["pass"]
