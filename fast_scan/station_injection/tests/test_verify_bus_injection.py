@@ -88,8 +88,8 @@ def test_classification_and_station_cause():
     dev = pd.DataFrame({"BRANCHDEVICEID": [10, 11], "BRANCHDEVICETYPE": ["Transformer", "Transformer"], "ISPAR": [True, False]})
     gone = v.classify_not_in_v2(legs, dev)
     assert gone.set_index("STATION").REASON.to_dict() == {"P": "PAR", "L": "TRANSFORMER_NOT_PAR"}
-    legs2 = legs.assign(MATCHMETHOD=["WINDINGKV", "WINDINGNAMEONLY"])
-    assert v.classify_not_in_v2(legs2, dev).set_index("STATION").REASON["L"] == "WINDINGNAMEONLY_NOT_IN_V2"
+    legs2 = legs.assign(MATCHMETHOD=["WINDINGKV", "TRANSFORMERNAME"])
+    assert v.classify_not_in_v2(legs2, dev).set_index("STATION").REASON["L"] == "TRANSFORMERNAME_NOT_IN_V2"
     cmp_df = pd.DataFrame({"STATION": ["L", "Z"], "BUS_MW": [0.0, 9.0], "OLD_MW": [-25.0, 0.0], "DIFF_MW": [25.0, 9.0],
                            "WITHIN_TOL": [False, False], "STATUS": ["BOTH", "BOTH"]})
     out = v.explain_station(cmp_df, gone).set_index("STATION")
@@ -181,10 +181,10 @@ def test_kcl_groups_only_pure_and_reports_percentiles():
     dim = pd.DataFrame({"BUSSTATION": [f"S{i}" for i in idx], "BUSKV": [138.0] * n}, index=idx)
     g = pd.DataFrame({"NET": [0.1] * n, "NLINE": [2.0] * n, "NXF": [0.0] * n, "CIMDEG": [2.0] * n}, index=idx)
     res, _ = v.kcl_check(dim, g, set(), set(), set())
-    assert res["groups"] == n and res["pass"] and res["p99"] == pytest.approx(0.1) and res["share_lt1"] == 1.0
+    assert res["groups"] == n and "pass" not in res and res["p99"] == pytest.approx(0.1) and res["share_lt1"] == 1.0
     g2 = g.copy()
     g2.loc[1:10, "NET"] = 50.0
-    assert not v.kcl_check(dim, g2, set(), set(), set())[0]["pass"]
+    assert v.kcl_check(dim, g2, set(), set(), set())[0]["share_lt1"] == pytest.approx(0.6)
     res2, _ = v.kcl_check(dim, g, {1, 2}, set(), {"S3"})
     assert res2["groups"] == n - 3
 
@@ -210,3 +210,19 @@ def test_generator_sign_check_not_evaluated_with_few_leads():
     legs = pd.DataFrame({"BRANCHDEVICEID": [1, 1], "SIDE": ["FROM", "TO"], "BUSNUMBER": [100, 500], "MW": [30.0, -30.0]})
     res, _ = v.generator_sign_check(legs, dev, {100}, {500})
     assert res["n"] == 1 and res["pass"] is None
+
+
+def test_kv_placement_gate_ignores_rekey_and_catches_wrong_voltage_bus():
+    legs = pd.DataFrame({"BRANCHDEVICENAME": ["MEXIA_AT1_H", "OK_LINE", "GSU", "NOT_BOOKED"], "BUSKV": [138.0, 138.0, 13.8, 138.0],
+                         "V2KV": [69.0, 138.0, 138.0, 69.0], "INV2": [True, True, True, False]})
+    bad = v.kv_placement_failures(legs)
+    assert bad.BRANCHDEVICENAME.tolist() == ["MEXIA_AT1_H"]
+
+
+def test_name_fallback_picks_winding_by_device_kv_and_star_needs_star_row():
+    text = v.BUS_SQL.read_text()
+    assert "ABS(o.NOMINALKV - d.KVLEVEL) <= 0.05" in text and "'TRANSFORMERNAME'" in text
+    assert "COUNT(DISTINCT st.WINDINGTEID) AS NSTAR" in text and "p.NMIR = 0 AND p.NSTAR >= 1" in text
+    assert "NULLIF(LISTAGG(CIMFILEID" in text
+    body = v.proc_dollar_body(text, "SP_REFRESH_ERCOT_BUS_INJECTION")
+    assert "SELECT DISTINCT CIMFILEID FROM AWDEV.ERCOTRT.ERCOTBUSINJECTION" not in body

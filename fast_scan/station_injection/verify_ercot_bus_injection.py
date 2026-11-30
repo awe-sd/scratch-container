@@ -205,6 +205,15 @@ def attach_v2(legs, v2):
     return legs.drop(columns=["V2KV_F", "V2KV_T", "STATIONNAME"])
 
 
+def kv_placement_failures(legs):
+    """Legs the station loader books (INV2) whose assigned bus's CIM kV and the station loader's kV are both >= 69 and differ.
+
+    Uses BUSKV (CIM) against V2KV before any re-key substitution, so a leg on the wrong-voltage bus of its transformer cannot hide.
+    """
+    x = legs[legs.INV2 & (legs.BUSKV >= 69) & (legs.V2KV >= 69) & ((legs.BUSKV - legs.V2KV).abs() > 0.05)]
+    return x
+
+
 def build_bus_dim(seg, win):
     """Independent bus dimension from the CIM tables: line ends first, then non-star windings.
 
@@ -256,7 +265,7 @@ def classify_not_in_v2(legs, devinfo):
     gone["REASON"] = "OTHER"
     gone.loc[gone.BRANCHDEVICETYPE == "Transformer", "REASON"] = "TRANSFORMER_NOT_PAR"
     if "MATCHMETHOD" in gone:
-        gone.loc[(gone.BRANCHDEVICETYPE == "Transformer") & (gone.MATCHMETHOD == "WINDINGNAMEONLY"), "REASON"] = "WINDINGNAMEONLY_NOT_IN_V2"
+        gone.loc[(gone.BRANCHDEVICETYPE == "Transformer") & (gone.MATCHMETHOD == "TRANSFORMERNAME"), "REASON"] = "TRANSFORMERNAME_NOT_IN_V2"
     gone.loc[gone.ISPAR.fillna(False).astype(bool), "REASON"] = "PAR"
     return gone
 
@@ -331,16 +340,13 @@ def orientation_check(legs, same_station_ids, pure):
     return res
 
 
-KCL_MIN_SHARE = 0.70
-
-
 def kcl_check(dim, g, rn_buses, wind_buses, loadgen_stations, limit_mw=1.0):
     """Net per (station, kV) group of buses when the whole group is pure switching (couplers are not in the SE feed).
 
     A group qualifies when none of its buses has a resource node, winding or transformer leg, every CIM line end on it is carried
     by an SE device, and its station has no load or generator definition (loads are not in the CIM node table).
-    Pass: share of qualifying groups with |net| < 1 MW is at least KCL_MIN_SHARE (0.70; the eight snapshots give 0.76 to 0.79) with at least 20 groups. Median, p90, p99 and max
-    are reported: loads missing from the definitions leave a tail (large industrial taps), so the tail is not gated.
+    A reported statistic, not a gate: placement within a station-kV group does not change the group net, so this cannot detect a
+    misplaced leg. Loads missing from the definitions leave a tail (large industrial taps).
     """
     d = dim.copy()
     d["KVR"] = d.BUSKV.round(1)
@@ -353,7 +359,6 @@ def kcl_check(dim, g, rn_buses, wind_buses, loadgen_stations, limit_mw=1.0):
     res = {"groups": len(ok), "multi_bus_groups": int((ok.NBUS > 1).sum()), "p50": a.quantile(.5) if len(ok) else float("nan"),
            "p90": a.quantile(.9) if len(ok) else float("nan"), "p99": a.quantile(.99) if len(ok) else float("nan"),
            "max": a.max() if len(ok) else float("nan"), "share_lt1": float((a < limit_mw).mean()) if len(ok) else float("nan")}
-    res["pass"] = bool(len(ok) >= 20 and res["share_lt1"] >= KCL_MIN_SHARE)
     return res, ok.assign(A=a).sort_values("A", ascending=False).head(5)
 
 
@@ -509,6 +514,12 @@ def run(ts, source, out_dir, check_loader_select=False):
     if dsum["total_mw"] > 1:
         print(drop_dev.head(10)[["BRANCHDEVICENAME", "BRANCHDEVICETYPE", "KIND", "DMW"]].to_string(index=False))
 
+    kvf = kv_placement_failures(legs)
+    kvf.to_csv(out_dir / f"kv_placement_failures_{tag}.csv", index=False)
+    print(f"  gate (kV) leg kV placement: legs the station loader books where the bus CIM kV and the station loader kV are both >= 69 and differ: "
+          f"{len(kvf)} of {int(legs.INV2.sum())} -> {'PASS' if kvf.empty else 'FAIL'}")
+    if len(kvf):
+        print(kvf[["BRANCHDEVICENAME", "SIDE", "STATION", "BUSNUMBER", "BUSNAME", "BUSKV", "V2KV", "MW", "MATCHMETHOD"]].head(15).to_string(index=False))
     # placement checks that can fail
     wind_buses = set(win.B.dropna())
     g = bus_degree_table(legs, seg)
@@ -530,9 +541,7 @@ def run(ts, source, out_dir, check_loader_select=False):
             k, worst = kcl_check(dim, g, rn, wind_buses, lg)
             results["kcl"] = k
             print(f"  check (ii) KCL per station-kV group of pure switching buses: groups {k['groups']} (multi-bus {k['multi_bus_groups']}), |net| share < 1 MW {k['share_lt1']:.3f} "
-                  f"(pass >= {KCL_MIN_SHARE}), p50 {k['p50']:.2f} p90 {k['p90']:.2f} p99 {k['p99']:.2f} max {k['max']:.2f} (tail = loads not in the definitions) -> {'PASS' if k['pass'] else 'FAIL'}")
-            if not k["pass"]:
-                print(worst.to_string())
+                  f"(reported, not a gate: it cannot detect misplacement), p50 {k['p50']:.2f} p90 {k['p90']:.2f} p99 {k['p99']:.2f} max {k['max']:.2f} (tail = loads not in the definitions)")
         two = seg[seg.FS != seg.TS]
         gen_buses = wind_buses - (set(two.F.dropna()) | set(two.T.dropna()))
         gs, gbad = generator_sign_check(legs, dev, gen_buses, rn)
