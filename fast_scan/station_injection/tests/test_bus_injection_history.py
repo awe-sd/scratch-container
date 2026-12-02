@@ -139,3 +139,39 @@ def test_dropped_summary_matches_the_loaders_return_string():
                  "null bus end 2 rows 2.25 |MW|; 2026-09-01..2026-09-30")
     empty = run.summarize_dropped(d.iloc[0:0], "a", "b")
     assert run.loader_return_string(empty, 0, 5, "a", "b").startswith("OK: 0 rows deleted, 5 rows inserted")
+
+
+# ---- placement gates ---------------------------------------------------------------------------------------------------
+import summarize_bus_history as sm  # noqa: E402
+
+
+def test_placement_sql_is_read_only_and_uses_the_window_dimension():
+    for sql in (bq.placement_counts_sql("QID", "2026-09-01", "2026-09-02"), bq.placement_list_sql("QID", "2026-09-01", "2026-09-02")):
+        assert "RESULT_SCAN('QID')" in sql and "{{" not in sql and "ERCOTBUSINJECTIONWINDOW" not in sql
+        assert "ERCOTLINESEGMENT" in sql and "ERCOTTRANSFORMERWINDING" in sql and "NOMINALKV <> 1" in sql
+        assert not re.search(r"\b(INSERT|DELETE|CREATE|DROP|CALL)\b", sql)
+    c = bq.placement_counts_sql("Q", "2026-09-01", "2026-09-02")
+    assert "V2KV >= 69" in c and "> 0.05" in c and "d.STATION <> l.STATION" in c and "NOT_IN_DIM" in c
+
+
+def test_combine_placement_sums_counts_and_merges_listing():
+    cnt = lambda n: pd.Series({c: float(n) for c in run.PLACEMENT_COUNT_COLS})  # noqa: E731
+    row = lambda h, t: {"CHECK_NAME": "KV_FAIL", "CIMFILEID": 1, "DEVICE": "D", "SIDE": "FROM", "BUSNUMBER": 5, "LEG_STATION": "S", "LEG_KV": 138.0,
+                        "V2KV": 69.0, "BUSSTATION": "S", "BUSKV": 138.0, "HOURS": h, "ABS_MW": 2.0 * h, "FIRST_TS": pd.Timestamp(t), "LAST_TS": pd.Timestamp(t)}
+    parts = [{"placement_counts": cnt(1), "placement_list": pd.DataFrame([row(3, "2024-01-02")])},
+             {"placement_counts": cnt(2), "placement_list": pd.DataFrame([row(4, "2024-01-09")])}]
+    counts, lst = run.combine_placement(parts)
+    assert counts["LEGS"] == 3.0 and counts["KV_FAIL_LEGS"] == 3.0
+    assert len(lst) == 1 and lst.HOURS.iloc[0] == 7 and lst.FIRST_TS.iloc[0] == pd.Timestamp("2024-01-02") and lst.LAST_TS.iloc[0] == pd.Timestamp("2024-01-09")
+    f = run.placement_log_fields(counts)
+    assert f["placement_kv_fail_legs"] == 3 and f["placement_legs"] == 3
+
+
+def test_placement_totals_and_dropped_events():
+    log = pd.DataFrame({"status": ["OK", "OK"], "placement_legs": [10, 20], "placement_kv_fail_legs": [0, 1], "placement_station_mismatch_legs": [0, 0],
+                        "placement_not_in_dim_legs": [0, 2]})
+    assert sm.placement_totals(log) == {"legs": 30, "kv": 1, "st": 0, "dim": 2, "months": 2}
+    assert sm.placement_totals(log.drop(columns="placement_legs")) is None
+    d = pd.DataFrame({"TS": ["2024-06-04 23:00:00", "2024-06-04 23:00:00", "2024-07-02 12:57:00"], "DEVICE": ["A", "B", "C"], "DMW": [1.0, 2.0, 0.0]})
+    ev = sm.dropped_events(d)
+    assert len(ev) == 1 and ev.n_devices.iloc[0] == 2 and ev.abs_mw.iloc[0] == 3.0 and bool(ev.first_hour_of_window.iloc[0])
