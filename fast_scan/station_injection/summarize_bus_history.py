@@ -55,18 +55,25 @@ def dropped_events(d):
     d = d[d.DMW > 0].copy()
     d["TS"] = pd.to_datetime(d.TS)
     g = d.groupby("TS").agg(devices=("DEVICE", lambda s: ", ".join(sorted(set(s)))), n_devices=("DEVICE", "nunique"), abs_mw=("DMW", "sum")).reset_index()
+    g["dev_mw"] = g.TS.map(d.groupby("TS").apply(lambda x: x.groupby("DEVICE").DMW.sum().to_dict(), include_groups=False))
     g["first_hour_of_window"] = (g.TS.dt.hour == 23) & g.TS.dt.strftime("%Y-%m-%d").isin(WINDOW_START_DATES)
     return g.sort_values("TS").reset_index(drop=True)
 
 
 def relabel_dropped(exc, ev):
-    """UNEXPLAINED residual rows whose (station, stamp) is a dropped-flow snapshot with a device named after the station get DROPPED_LABEL."""
+    """UNEXPLAINED residual rows get DROPPED_LABEL when the station is a prefix of an underscore token of a device dropped at the same stamp
+    and |RESID_MW| <= MW dropped by those matching devices + 1."""
     exc = exc.copy()
     if exc.empty or ev is None or ev.empty:
         return exc
-    snap = {ts: devs for ts, devs in zip(ev.TS, ev.devices)}
-    hit = [c == "UNEXPLAINED" and ts in snap and str(st) in snap[ts] for c, ts, st in zip(exc.CAUSE_CLASS, exc.TS, exc.STATION)]
-    exc.loc[hit, "CAUSE_CLASS"] = DROPPED_LABEL
+    snap = {ts: m for ts, m in zip(ev.TS, ev.dev_mw)}
+
+    def hit(c, ts, st, r):
+        if c != "UNEXPLAINED" or ts not in snap:
+            return False
+        mw = sum(v for dv, v in snap[ts].items() if any(t.startswith(str(st)) for t in dv.split("_")))
+        return mw > 0 and abs(r) <= mw + 1.0
+    exc.loc[[hit(c, ts, st, r) for c, ts, st, r in zip(exc.CAUSE_CLASS, exc.TS, exc.STATION, exc.RESID_MW)], "CAUSE_CLASS"] = DROPPED_LABEL
     return exc
 
 
@@ -110,8 +117,8 @@ def main():
     L = ["# Bus-level injection vs ERCOTSTATIONINJECTION, full history", ""]
     L.append(f"Months OK: {len(ok)}; failed or missing: {len(log) - len(ok)}. Range {ok.start.min()} .. {ok.end.max()}.")
     L += ["", "## What this comparison proves, and what it does not", "",
-          "Proves: the bus rows sum to the old station table within 1 MW at (station, hour) and at (station, kV, hour); totals are conserved at those "
-          "grains, and no flow is lost except the dropped flow listed below.",
+          "Proves: the bus rows sum to the old station table within 1 MW at (station, hour) and at (station, kV, hour), except the intended differences "
+          "(phase shifters, LARDVFT_VFT_1, MEXIA_AT1_H) and the dropped flow, both listed below; totals are otherwise conserved at those grains.",
           "Does NOT prove bus placement. The roll-up groups by the station label of the SE device (MIN over the bus's legs) and, for booked legs, the "
           "old loader's own kV, so a leg put on the wrong bus of the right station, or on a bus of the wrong voltage in the same station, still "
           "sums to the same station cell. Placement is tested separately below (kV gate, CIM station, bus in the CIM dimension).",
@@ -214,11 +221,13 @@ def main():
                  f"{int(ev.first_hour_of_window.sum())} of {len(ev)} snapshots fall in the 23:00 hour on dates confirmed by review as model window starts "
                  f"({', '.join(WINDOW_START_DATES)}); the local run data holds no window start list: "
                  "a device retiring in the new model still reports in SE for that stamp and has no bus in the new window.")
-        L += ["", "| snapshot | devices | abs MW dropped | 23:00 hour on a window start date |", "|---|---|---|---|"]
+        L += ["", "| snapshot | devices | abs MW dropped |", "|---|---|---|"]
         for r in ev.itertuples():
-            L.append(f"| {r.TS} | {r.devices} | {r.abs_mw:,.1f} | {r.first_hour_of_window} |")
+            L.append(f"| {r.TS} | {r.devices} | {r.abs_mw:,.1f} |")
         n_rel = int(((exc.CAUSE_CLASS == DROPPED_LABEL) & (exc.GRAIN == "STATION")).sum()) if len(exc) else 0
         L.append(f"\n{n_rel} station-hour residual rows coincide with these snapshots (station named in a dropped device, same stamp) and are labelled '{DROPPED_LABEL}'.")
+        n_snap = int(exc[(exc.CAUSE_CLASS == DROPPED_LABEL) & (exc.GRAIN == "STATION")].TS.nunique()) if len(exc) else 0
+        L.append(f"Only {n_snap} of the {len(ev)} snapshots leave a station residual above 1 MW; in the other {len(ev) - n_snap} the bus roll-up still matches the old table, so the old table does not carry that flow either.")
     L.append("Caution: SE and the CIM model can be one stamp out of step in the first hour after each model change, so station-hours there can differ for timing reasons.")
 
     L += ["", "## Run", "", f"Wall seconds summed over months: {ok.seconds.sum():,.0f}; bus CSV total {ok.csv_bytes.sum() / 1e9:.2f} GB; bus rows {int(ok.bus_rows_from_legs.sum()):,}; max peak RSS {ok.peak_rss_mb.max():.0f} MB.",

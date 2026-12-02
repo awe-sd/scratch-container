@@ -188,9 +188,19 @@ def test_dropped_flow_residual_rows_are_relabelled_and_window_dates_checked():
     assert bool(ev.loc[pd.Timestamp("2024-06-04 23:00:00"), "first_hour_of_window"])
     assert not bool(ev.loc[pd.Timestamp("2024-03-01 23:00:00"), "first_hour_of_window"])
     exc = pd.DataFrame({"GRAIN": ["STATION", "STATION", "STATION"], "TS": pd.to_datetime(["2024-06-04 23:00:00", "2024-06-04 23:00:00", "2024-07-05 00:00:00"]),
-                        "STATION": ["WINEC", "OTHER", "WINEC"], "CAUSE_CLASS": ["UNEXPLAINED"] * 3})
+                        "STATION": ["WINEC", "OTHER", "WINEC"], "RESID_MW": [5.0, 5.0, 5.0], "CAUSE_CLASS": ["UNEXPLAINED"] * 3})
     out = sm.relabel_dropped(exc, ev.reset_index())
     assert list(out.CAUSE_CLASS) == [sm.DROPPED_LABEL, "UNEXPLAINED", "UNEXPLAINED"]
+
+
+def test_dropped_relabel_needs_token_prefix_and_bounded_residual():
+    d = pd.DataFrame({"TS": ["2024-06-04 23:00:00"] * 2, "DEVICE": ["CRM3_WINECU1", "SAGC_WINECU1"], "DMW": [4.0, 3.0]})
+    ev = sm.dropped_events(d)
+    ts = pd.Timestamp("2024-06-04 23:00:00")
+    exc = pd.DataFrame({"GRAIN": ["STATION"] * 4, "TS": [ts] * 4, "STATION": ["WINEC", "INEC", "WINEC", "CRM3"],
+                        "RESID_MW": [-7.5, 5.0, 8.5, -3.9], "CAUSE_CLASS": ["UNEXPLAINED"] * 4})
+    out = sm.relabel_dropped(exc, ev)
+    assert list(out.CAUSE_CLASS) == [sm.DROPPED_LABEL, "UNEXPLAINED", "UNEXPLAINED", sm.DROPPED_LABEL]
 
 
 def test_known_kv_exception_note_only_when_present():
@@ -202,7 +212,7 @@ def test_known_kv_exception_note_only_when_present():
 
 def test_summary_wording_blocks_present():
     src = (HERE.parent / "summarize_bus_history.py").read_text()
-    for s in ("sum to the old station table within 1 MW", "only gate with an independent reference", "nearly hold by construction",
+    for s in ("except the intended differences", "only gate with an independent reference", "nearly hold by construction",
               "No gate tests which bus is chosen", "fast scan V4", "Rows carrying MW"):
         assert s in src
     assert "booked once" not in src and "device | leg-hours" not in src
