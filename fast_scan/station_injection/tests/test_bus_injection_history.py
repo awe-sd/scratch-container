@@ -175,3 +175,34 @@ def test_placement_totals_and_dropped_events():
     d = pd.DataFrame({"TS": ["2024-06-04 23:00:00", "2024-06-04 23:00:00", "2024-07-02 12:57:00"], "DEVICE": ["A", "B", "C"], "DMW": [1.0, 2.0, 0.0]})
     ev = sm.dropped_events(d)
     assert len(ev) == 1 and ev.n_devices.iloc[0] == 2 and ev.abs_mw.iloc[0] == 3.0 and bool(ev.first_hour_of_window.iloc[0])
+
+
+def test_placement_sql_left_joins_the_dimension():
+    for sql in (bq.placement_counts_sql("Q", "2026-09-01", "2026-09-02"), bq.placement_list_sql("Q", "2026-09-01", "2026-09-02")):
+        assert "LEFT JOIN DIM d ON d.CIMFILEID = l.CIMFILEID AND d.BUS = l.BUSNUMBER" in sql
+
+
+def test_dropped_flow_residual_rows_are_relabelled_and_window_dates_checked():
+    d = pd.DataFrame({"TS": ["2024-06-04 23:00:00", "2024-07-02 12:00:00", "2024-03-01 23:00:00"], "DEVICE": ["CRM3_WINECU1", "X_Y", "A_B"], "DMW": [9.0, 1.0, 2.0]})
+    ev = sm.dropped_events(d).set_index("TS")
+    assert bool(ev.loc[pd.Timestamp("2024-06-04 23:00:00"), "first_hour_of_window"])
+    assert not bool(ev.loc[pd.Timestamp("2024-03-01 23:00:00"), "first_hour_of_window"])
+    exc = pd.DataFrame({"GRAIN": ["STATION", "STATION", "STATION"], "TS": pd.to_datetime(["2024-06-04 23:00:00", "2024-06-04 23:00:00", "2024-07-05 00:00:00"]),
+                        "STATION": ["WINEC", "OTHER", "WINEC"], "CAUSE_CLASS": ["UNEXPLAINED"] * 3})
+    out = sm.relabel_dropped(exc, ev.reset_index())
+    assert list(out.CAUSE_CLASS) == [sm.DROPPED_LABEL, "UNEXPLAINED", "UNEXPLAINED"]
+
+
+def test_known_kv_exception_note_only_when_present():
+    row = {"CHECK_NAME": "KV_FAIL", "DEVICE": "DOW_RISN", "FIRST_TS": "2024-04-09 23:52:00"}
+    assert len(sm.placement_exception_notes(pd.DataFrame([row]))) == 1
+    assert sm.placement_exception_notes(pd.DataFrame([row | {"DEVICE": "OTHER"}])) == []
+    assert sm.placement_exception_notes(pd.DataFrame()) == []
+
+
+def test_summary_wording_blocks_present():
+    src = (HERE.parent / "summarize_bus_history.py").read_text()
+    for s in ("sum to the old station table within 1 MW", "only gate with an independent reference", "nearly hold by construction",
+              "No gate tests which bus is chosen", "fast scan V4", "Rows carrying MW"):
+        assert s in src
+    assert "booked once" not in src and "device | leg-hours" not in src
