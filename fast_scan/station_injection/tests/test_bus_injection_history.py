@@ -1,0 +1,141 @@
+"""bus_injection_query.sql generator (cannot drift from the procedures) and the history runner's pure logic. No database."""
+import re
+import sys
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import build_bus_injection_query as bq  # noqa: E402
+import run_bus_injection_history as run  # noqa: E402
+import verify_ercot_bus_injection as v  # noqa: E402
+
+
+# ---- the query file against the procedures -----------------------------------------------------------------------------
+def test_committed_query_is_what_the_procedures_generate():
+    assert bq.QUERY_FILE.read_text() == bq.render(), "bus_injection_query.sql is stale: run build_bus_injection_query.py"
+
+
+def test_query_is_one_read_only_select_with_two_tokens():
+    text = bq.QUERY_FILE.read_text()
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("--"))
+    assert code.lstrip().upper().startswith("WITH ")
+    assert code.rstrip().endswith(";") and code.count(";") == 1
+    for bad in (r"\bINSERT\b", r"\bDELETE\b", r"\bCREATE\b", r"\bDROP\b", r"\bUPDATE\b", r"\bMERGE\b", r"\bCALL\b", r"TEMPORARY"):
+        assert not re.search(bad, code, re.I), bad
+    assert code.count(bq.START_TOKEN) == 3 and code.count(bq.END_TOKEN) == 3
+    assert not re.findall(r"(?<!:):[A-Za-z_]\w*", code)
+    for gone in ("ERCOTBUSINJECTIONWINDOW", "AWDEV.ERCOTRT.ERCOTSEBRANCHBUSMAP", "ERCOTBUSINJECTION ", "TMP_FLOW AS (SELECT BRANCHDEVICEID, \"TIMESTAMP\", FROMMW, TOMW FROM AW.DBO.ISOERCOTSEBRANCH\n    WHERE \"TIMESTAMP\" >= DATEADD(MINUTE, -30, :"):
+        assert gone not in code
+
+
+def test_query_bounds_the_se_scan_by_timestamp():
+    code = bq.QUERY_FILE.read_text()
+    assert code.count("AW.DBO.ISOERCOTSEBRANCH\n") == 1 and "FROM AW.DBO.ISOERCOTSEBRANCH\n    WHERE \"TIMESTAMP\" >=" in code
+
+
+def test_loader_ctes_appear_verbatim_in_the_query():
+    """LEG and LEGFLOW of the loader (modulo the map-table and window stand-ins) are inside the query unchanged."""
+    chain = v.cte_chain_through(bq._loader_select(), "LEGFLOW")
+    for name in ("LEG", "LEGFLOW"):
+        piece = v.use_window_cte(v.cte(chain, name))
+        assert piece in bq.QUERY_FILE.read_text()
+
+
+def test_map_select_is_the_procs_with_only_the_file_filter_changed():
+    body = v.proc_dollar_body(v.BUS_SQL.read_text(), "SP_BUILD_ERCOT_BUS_INJECTION_MAP")
+    proc_sel = v.insert_select(body, v.MAP_TABLE)
+    gen = bq.range_map_select()
+    assert gen == proc_sel.replace(bq.MAP_FILE_FILTER, bq.WINDOW_RANGE_FILTER)
+    assert ":P_CIMFILEID" not in gen
+
+
+def test_proc_change_is_detected(monkeypatch):
+    """If the loader's snapshot rule changes, the regenerated text differs from the committed file."""
+    orig = bq._temp_table_select
+
+    def changed(body, name):
+        s = orig(body, name)
+        return s.replace("0.5 * :v_devices", "0.6 * :v_devices") if name == "TMP_SNAPSHOT" else s
+    monkeypatch.setattr(bq, "_temp_table_select", changed)
+    assert bq.render() != bq.QUERY_FILE.read_text()
+
+
+def test_fill_replaces_both_tokens():
+    sql = bq.fill(bq.QUERY_FILE.read_text(), "2026-09-01", "2026-09-07")
+    assert "{{" not in sql and "TO_DATE('2026-09-01')" in sql and "TO_DATE('2026-09-07')" in sql
+
+
+def test_legs_and_dropped_queries_reuse_the_same_inputs():
+    legs, dropped = bq.legs_query_body(), bq.dropped_query_body()
+    for sql in (legs, dropped):
+        assert "MAPSEL (CIMFILEID" in sql and "ERCOTBUSINJECTIONWINDOW" not in sql
+    assert "MIRROR AS (" in legs and "TERMINAL AS (" in legs and "KIND" in dropped
+
+
+def test_compare_sql_reads_result_scan_and_old_table_only():
+    for sql in (bq.summary_sql("QID", "2026-09-01", "2026-09-02", "STATION"), bq.exceptions_sql("QID", "2026-09-01", "2026-09-02")):
+        assert "RESULT_SCAN('QID')" in sql and "AW.DBO.ERCOTSTATIONINJECTION" in sql
+        assert not re.search(r"\b(INSERT|DELETE|CREATE|DROP|CALL)\b", sql)
+
+
+# ---- runner logic ------------------------------------------------------------------------------------------------------
+def test_month_ranges_clip_and_cross_years():
+    r = run.month_ranges(date(2022, 1, 1), date(2026, 9, 19))
+    assert len(r) == 57 and r[0] == ("202201", date(2022, 1, 1), date(2022, 1, 31)) and r[-1] == ("202609", date(2026, 9, 1), date(2026, 9, 19))
+    assert run.month_ranges(date(2024, 2, 10), date(2024, 3, 5)) == [("202402", date(2024, 2, 10), date(2024, 2, 29)), ("202403", date(2024, 3, 1), date(2024, 3, 5))]
+    assert [t for t, _, _ in run.month_ranges(date(2022, 11, 15), date(2023, 1, 2))] == ["202211", "202212", "202301"]
+
+
+def test_split_days_partitions_the_month():
+    parts = run.split_days(date(2026, 8, 1), date(2026, 8, 31), 7)
+    assert parts[0] == (date(2026, 8, 1), date(2026, 8, 7)) and parts[-1] == (date(2026, 8, 29), date(2026, 8, 31))
+    assert sum((b - a).days + 1 for a, b in parts) == 31
+    assert run.split_days(date(2026, 8, 1), date(2026, 8, 31), 0) == [(date(2026, 8, 1), date(2026, 8, 31))]
+
+
+def test_month_done_needs_ok_row_and_files(tmp_path):
+    assert not run.month_done(tmp_path, "202201")
+    run.write_log_row(tmp_path, {"month": "202201", "status": "OK"})
+    assert not run.month_done(tmp_path, "202201")                    # files missing
+    for f in run.expected_files("202201"):
+        (tmp_path / f).write_text("x")
+    assert run.month_done(tmp_path, "202201") and not run.month_done(tmp_path, "202202")
+    run.write_log_row(tmp_path, {"month": "202201", "status": "FAILED: boom"})
+    assert not run.month_done(tmp_path, "202201")
+    run.write_log_row(tmp_path, {"month": "202201", "status": "OK"})
+    (tmp_path / "bus_202201.csv.gz").unlink()
+    assert not run.month_done(tmp_path, "202201") and run.month_done(tmp_path, "202201", bus=False)
+
+
+def _summ(rows):
+    cols = ["STATION", "ROWS_TOTAL", "ROWS_BOTH", "ROWS_WITHIN_1MW", "ROWS_ONLY_BUS", "ROWS_ONLY_OLD", "MAX_ABS_DIFF", "SUM_DIFF", "SUM_ABS_DIFF",
+            "ROWS_INTENDED", "ROWS_UNEXPLAINED", "SUM_ABS_RESID_UNEXPLAINED", "MAX_ABS_RESID_UNEXPLAINED", "FIRST_UNEXPLAINED_TS", "LAST_UNEXPLAINED_TS",
+            "UNEXPLAINED_DEVICES"]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def test_merge_summaries_sums_and_keeps_extremes():
+    a = _summ([["X", 10, 10, 9, 0, 0, 3.0, 2.0, 4.0, 0, 1, 3.0, 3.0, pd.Timestamp("2022-01-02"), pd.Timestamp("2022-01-02"), "D1"]])
+    b = _summ([["X", 5, 5, 4, 0, 1, 7.0, -1.0, 8.0, 1, 1, 7.0, 7.0, pd.Timestamp("2022-01-09"), pd.Timestamp("2022-01-09"), "D2|D1"],
+               ["Y", 2, 2, 2, 0, 0, 0.1, 0.0, 0.1, 0, 0, 0.0, 0.0, pd.NaT, pd.NaT, ""]])
+    m = run.merge_summaries([a, b], ["STATION"]).set_index("STATION")
+    x = m.loc["X"]
+    assert (x.ROWS_TOTAL, x.ROWS_WITHIN_1MW, x.ROWS_ONLY_OLD, x.ROWS_UNEXPLAINED) == (15, 13, 1, 2)
+    assert x.MAX_ABS_DIFF == 7.0 and x.SUM_DIFF == 1.0 and x.SUM_ABS_RESID_UNEXPLAINED == 10.0
+    assert x.FIRST_UNEXPLAINED_TS == pd.Timestamp("2022-01-02") and x.LAST_UNEXPLAINED_TS == pd.Timestamp("2022-01-09")
+    assert x.UNEXPLAINED_DEVICES == "D1|D2" and m.loc["Y"].ROWS_TOTAL == 2
+
+
+def test_dropped_summary_matches_the_loaders_return_string():
+    d = pd.DataFrame({"TS": ["t1", "t1", "t2"], "BRANCHDEVICEID": [1, 2, 3], "KIND": ["NOMAP", "NULLEND", "NULLEND"], "DMW": [0.5, 2.0, 0.25]})
+    r = run.summarize_dropped(d, "2026-09-01", "2026-09-30")
+    assert (r["nomap_rows"], r["nullend_rows"], r["worst_ts"], r["worst_mw"]) == (1, 2, "t1", 2.5)
+    s = run.loader_return_string(r, 0, 123, "2026-09-01", "2026-09-30")
+    assert s == ("WARN: dropped flow, worst snapshot t1 2.5 MW. 0 rows deleted, 123 rows inserted; dropped: no map row 1 rows 0.5 |MW|, "
+                 "null bus end 2 rows 2.25 |MW|; 2026-09-01..2026-09-30")
+    empty = run.summarize_dropped(d.iloc[0:0], "a", "b")
+    assert run.loader_return_string(empty, 0, 5, "a", "b").startswith("OK: 0 rows deleted, 5 rows inserted")
