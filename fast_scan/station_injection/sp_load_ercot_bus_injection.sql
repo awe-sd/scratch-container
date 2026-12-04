@@ -471,12 +471,12 @@ END;
 $$;
 
 -- ===========================================================================
--- Part 3: daily task. warehouse is LOAD_ESTIMATION; 06:00 America/Chicago is a default
+-- Part 3: daily task. warehouse is LOAD_ESTIMATION; 06:00 America/New_York (Eastern) is a default
 -- to be moved after the time ISOERCOTSEBRANCH has the previous day's last rows.
 -- ===========================================================================
 CREATE OR REPLACE TASK AWDEV.ERCOTRT.TASK_REFRESH_ERCOT_BUS_INJECTION
     WAREHOUSE = LOAD_ESTIMATION
-    SCHEDULE = 'USING CRON 0 6 * * * America/Chicago'
+    SCHEDULE = 'USING CRON 0 6 * * * America/New_York'
 AS
     CALL AWDEV.ERCOTRT.SP_REFRESH_ERCOT_BUS_INJECTION();
 -- RUN LAST, only after the full history load and one manual refresh CALL (the task is created suspended):
