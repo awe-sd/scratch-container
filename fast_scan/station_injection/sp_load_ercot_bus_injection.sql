@@ -471,11 +471,11 @@ END;
 $$;
 
 -- ===========================================================================
--- Part 3: daily task. REPLACE <WAREHOUSE> (not discoverable from the read-only role); 06:00 America/Chicago is a default
+-- Part 3: daily task. warehouse is LOAD_ESTIMATION; 06:00 America/Chicago is a default
 -- to be moved after the time ISOERCOTSEBRANCH has the previous day's last rows.
 -- ===========================================================================
 CREATE OR REPLACE TASK AWDEV.ERCOTRT.TASK_REFRESH_ERCOT_BUS_INJECTION
-    WAREHOUSE = <WAREHOUSE>
+    WAREHOUSE = LOAD_ESTIMATION
     SCHEDULE = 'USING CRON 0 6 * * * America/Chicago'
 AS
     CALL AWDEV.ERCOTRT.SP_REFRESH_ERCOT_BUS_INJECTION();
